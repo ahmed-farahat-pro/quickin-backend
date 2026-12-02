@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server'
+import { getIdentityState } from '@/lib/local/db'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { getUserFromRequest } from '@/lib/local/auth'
 import { deleteListingCommentReply, replyToListingComment } from '@/lib/local/listing-comments'
 import { pendingWarningFor } from '@/lib/local/moderation'
@@ -19,6 +21,13 @@ export async function PUT(req: Request, ctx: { params: Promise<{ id: string; com
     const { id, commentId } = await ctx.params
     const user = await getUserFromRequest(req)
     if (!user) return NextResponse.json({ error: 'Not signed in' }, { status: 401, headers: CORS })
+    const profileBlock = profileActionBlock(await getIdentityState(user.id), 'comment')
+    if (profileBlock) {
+      return NextResponse.json(
+        { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
+        { status: 403, headers: CORS }
+      )
+    }
     const warning = await pendingWarningFor(user.id)
     if (warning) return NextResponse.json(warningGateBody(warning), { status: WARNING_GATE_STATUS, headers: CORS })
     const body = await req.json().catch(() => ({}))

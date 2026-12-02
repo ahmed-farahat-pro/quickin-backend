@@ -1,8 +1,10 @@
 import { NextResponse } from 'next/server'
 import { getUserFromRequest } from '@/lib/local/auth'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import {
   getApplicantProfile,
   getHostState,
+  getIdentityState,
   getPayoutMethod,
   getVerificationStatusFromTable,
   savePayoutMethod,
@@ -64,6 +66,13 @@ export async function POST(req: Request) {
     const me = await getUserFromRequest(req)
     if (!me || me.id === 'admin') {
       return NextResponse.json({ error: 'Not signed in' }, { status: 401, headers: CORS })
+    }
+    const profileBlock = profileActionBlock(await getIdentityState(me.id), 'host_apply')
+    if (profileBlock) {
+      return NextResponse.json(
+        { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
+        { status: 403, headers: CORS }
+      )
     }
     const b = await req.json().catch(() => ({}))
     // Collapses whitespace and drops invisibles as well as trimming, so what we

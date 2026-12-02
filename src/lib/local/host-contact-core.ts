@@ -40,3 +40,27 @@ export const HOST_PHONE_VISIBLE_SQL =
  *  host is read in SQL (getFullProfile → `phone_required`). */
 export const HOST_PHONE_REQUIRED_MESSAGE =
   'Hosts must keep a phone number — guests reach you on it once their booking is paid'
+
+// ---- The other direction: the GUEST's number, as the host sees it ----------
+//
+// A host sees who is asking (guest_name) on every request, but not how to reach
+// them. The guest's phone is released to the host once the booking is
+// CONFIRMED — not while it is pending, and not on a rejected or cancelled one.
+// Unlike the host's number this does NOT wait for payment: the product rule is
+// "status Confirmed", and a host needs to reach a confirmed guest about arrival
+// whether or not the transfer has cleared yet.
+//
+// Same two-twin shape as above: SQL for getHostBookings, a function for tests.
+
+/** Booking statuses under which the host may see the guest's phone. A completed
+ *  stay keeps it (a host may need to reach a guest about a forgotten item). */
+export const GUEST_PHONE_STATUSES = ['confirmed', 'completed'] as const
+
+/** True when the host on this booking may see the guest's phone number. */
+export function guestPhoneVisible(b: { status?: unknown }): boolean {
+  return (GUEST_PHONE_STATUSES as readonly string[]).includes(String(b.status ?? ''))
+}
+
+/** The SQL twin of guestPhoneVisible. Expects `b` (bookings) in scope. */
+export const GUEST_PHONE_VISIBLE_SQL =
+  `(b.status IN (${GUEST_PHONE_STATUSES.map((s) => `'${s}'`).join(', ')}))`

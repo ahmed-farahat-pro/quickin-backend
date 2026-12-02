@@ -45,3 +45,37 @@ describe('HOST_PHONE_VISIBLE_SQL', () => {
     assert.match(HOST_PHONE_VISIBLE_SQL, /COALESCE\(b\.payment_status, 'unpaid'\) = 'paid'/)
   })
 })
+
+// ---- The guest's number, as the host sees it (getHostBookings → guest_phone) ----
+import {
+  GUEST_PHONE_STATUSES,
+  GUEST_PHONE_VISIBLE_SQL,
+  guestPhoneVisible,
+} from '../../src/lib/local/host-contact-core.ts'
+
+describe('guestPhoneVisible', () => {
+  test('a confirmed booking shows the guest number to the host', () => {
+    assert.equal(guestPhoneVisible({ status: 'confirmed' }), true)
+  })
+
+  test('a completed stay keeps showing it', () => {
+    assert.equal(guestPhoneVisible({ status: 'completed' }), true)
+  })
+
+  test('a pending request never shows it', () => {
+    assert.equal(guestPhoneVisible({ status: 'pending' }), false)
+  })
+
+  test('rejected, cancelled and unknown statuses hide it', () => {
+    for (const status of ['rejected', 'cancelled', '', null, undefined, 'CONFIRMED']) {
+      assert.equal(guestPhoneVisible({ status }), false, String(status))
+    }
+  })
+})
+
+describe('GUEST_PHONE_VISIBLE_SQL', () => {
+  test('names exactly the statuses the function allows, and never pending', () => {
+    for (const s of GUEST_PHONE_STATUSES) assert.match(GUEST_PHONE_VISIBLE_SQL, new RegExp(`'${s}'`))
+    for (const s of ['pending', 'rejected', 'cancelled']) assert.doesNotMatch(GUEST_PHONE_VISIBLE_SQL, new RegExp(`'${s}'`))
+  })
+})

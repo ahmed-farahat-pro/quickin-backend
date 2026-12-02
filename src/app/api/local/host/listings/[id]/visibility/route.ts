@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
-import { hostSetListingPublished } from '@/lib/local/db'
+import { getIdentityState, hostSetListingPublished } from '@/lib/local/db'
+import { profileActionBlock, visibilityChangeIsGated } from '@/lib/local/profile-completion-core'
 import { reactivateBlockMessage } from '@/lib/local/host-visibility-core'
 import { getUserFromRequest } from '@/lib/local/auth'
 
@@ -65,6 +66,15 @@ export async function PATCH(
         { error: 'Send { "is_published": true } to reactivate or { "is_published": false } to deactivate' },
         { status: 400, headers: CORS },
       )
+    }
+
+    // Putting a listing back on the market is a publish, so an incomplete profile
+    // (profile-completion-core) is refused; taking one OFF the market never is.
+    if (visibilityChangeIsGated(next)) {
+      const block = profileActionBlock(await getIdentityState(user.id), 'publish_listing')
+      if (block) {
+        return NextResponse.json({ error: block.message, code: block.code, missing: block.missing }, { status: 403, headers: CORS })
+      }
     }
 
     // Ownership is enforced inside the SQL (host_id = the signed-in user), so a

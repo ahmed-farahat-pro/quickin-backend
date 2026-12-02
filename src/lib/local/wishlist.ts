@@ -1,5 +1,6 @@
 import { pool } from './pool'
-import { LISTING_COLS, type Listing } from './db'
+import { FROM_PRICE_COL, LISTING_COLS, fromPriceLateral, type Listing } from './db'
+import { cairoToday, fromPriceWindow } from './from-price-core'
 import { emptyServicesPart, type WishItemType } from './wishlist-core'
 
 // Wishlist: a signed-in user saves listings. One row per (user, item_type, item_id).
@@ -63,12 +64,15 @@ export async function getWishlistIds(userId: string): Promise<{ listingIds: stri
 export async function getWishlist(userId: string): Promise<{ listings: Listing[]; services: never[] }> {
   const { services } = emptyServicesPart()
   if (!isUuid(userId)) return { listings: [], services }
+  const win = fromPriceWindow(cairoToday(Date.now()))
   const listings = await pool.query(
-    `SELECT ${LISTING_COLS} FROM listings l
+    // $2/$3: the card's "From" window — the next 12 months (no dates here).
+    `SELECT ${LISTING_COLS}, ${FROM_PRICE_COL} FROM listings l
        JOIN wishlists w ON w.item_id = l.id AND w.item_type = 'listing'
+       ${fromPriceLateral(2, 3)}
       WHERE w.user_id = $1 AND l.is_published = true
       ORDER BY w.created_at DESC`,
-    [userId]
+    [userId, win.start, win.end]
   )
   return { listings: listings.rows as Listing[], services }
 }

@@ -19,7 +19,7 @@ npm run dev        # API at http://localhost:4000
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET  | `/api/local/destinations` | The explore **region rail**: all 12 regions in rail order, each `{ name, slug, name_ar, icon, count, sub_areas: [{ id, slug, name, name_ar, km_marker, location_note, count }] }`. A sub-area is a `resorts` row (active, or still holding published listings), ordered by `sort_order` → km marker → name. Empty `sub_areas` = hide the chip row. When a region has chips AND published listings with no catalog resort, a synthetic **Other** chip comes last (`slug: 'other'`, `id: 'other-<region slug>'`, `name_ar: 'أخرى'`) — see *Typed resorts go to Other* below. Public, `s-maxage=60`. Before `migrate-destinations.mjs` runs it degrades to names only. Pure logic: `destinations-core.ts` |
-| GET  | `/api/local/listings` | All published listings. Filters: `?region=` (name or slug) `&area=` (sub-area slug — narrows within the region; unknown slug → `[]`; **`other`** = listings with no catalog resort, i.e. what hosts typed themselves) `&location=&guests=&checkIn=YYYY-MM-DD&checkOut=YYYY-MM-DD`. `?sort=` is `recommended` (default) \| `price_asc` \| `price_desc` \| `newest`; **`recommended` ranks by rating + completed bookings** — see Search ranking below |
+| GET  | `/api/local/listings` | All published listings. Filters: `?region=` (name or slug) `&area=` (sub-area slug — narrows within the region; unknown slug → `[]`; **`other`** = listings with no catalog resort, i.e. what hosts typed themselves) `&location=&guests=&checkIn=YYYY-MM-DD&checkOut=YYYY-MM-DD`. `?minPrice=&maxPrice=` and the price sorts use **`from_price`**, the lowest night shown on the card (see "A card shows the lowest night"). `?sort=` is `recommended` (default) \| `price_asc` \| `price_desc` \| `newest`; **`recommended` ranks by rating + completed bookings** — see Search ranking below |
 | GET  | `/api/local/listings/[id]` | One listing by UUID (404 if missing). **404 also when the listing is unpublished** — a listing a host or an operator has taken down stops resolving from a deep link too, not only from search. Its own host still gets it (that is what the dashboard's *View* opens); `?asHost=1` additionally switches to the raw-price projection, and is honoured only for the actual host |
 | POST | `/api/local/listings` | Create a listing (approved + identity-verified host). The response is the listing plus **`pin_warning`** — `null`, or `{code, scope, message}` when the map pin falls outside the `country` / `region` the host chose. It is a **warning**: the listing is created either way. A lat/lng outside ±90/±180 is a different matter and answers **400** |
 | PATCH | `/api/local/listings/[id]` | The host edits their listing. Carries the same **`pin_warning`** field, for the same reason — a pin can be dragged into the wrong country from the editor too |
@@ -45,6 +45,8 @@ npm run dev        # API at http://localhost:4000
 | POST | `/api/auth/signup` | Register: email + password + `full_name`, **plus `phone`, `doc_type`, `id_number`, `id_front`, `id_back` (all required)**, plus the role pages: `role` (`guest` default \| `host`); a guest may add `refund_method` (optional, the payout-method body); a host must add `host_type`, `address`, `company?`, `notes?`, `terms_accepted: true` and `payout` (the payout-method body) and is filed as a **pending host application**. `400 {error, fields}` keyed like the body, every step's fields in one map. Files the ID to `/ops` as `source='signup'`. See *Signup picks Guest or Host* |
 | GET  | `/api/local/account/identity` | The signed-in user's identity state (`identity_required`, `identity_complete`, `verification_status`, `verification_note`) |
 | POST | `/api/local/account/identity` | "Complete your account" for a first Google sign-in: `{phone, doc_type, id_number, id_front, id_back}` + the same role fields as `/api/auth/signup` → identity state + host state. `400 {error, fields}`; `409` when nothing is owed |
+| GET  | `/api/local/account/profile-completion` | Every account's mandatory-profile state: `profile_complete`, `profile_missing` (`full_name` \| `phone` \| `id_document` \| `payout` — payout for approved hosts only), `message`, plus identity + host state. Also carried by `/api/auth/me` and every auth response |
+| POST | `/api/local/account/profile-completion` | "Complete your profile": `{full_name?, phone?, doc_type?, id_number?, id_front?, id_back?, payout?}` — only the MISSING fields are read, the rest are ignored → same shape as GET. `400 {error, fields}`; `409` when nothing is owed. See "Every account needs a complete profile" |
 | GET/PUT/DELETE | `/api/local/account/refund-method` | Any signed-in user's **refund destination** (bank account / InstaPay) → `{refund_method, refund_ready}`. Same body and validation as `PUT /api/local/host/payout-method`, and the **same one-row-per-user record** (`host_payout_methods`) — one place QuickIn sends this person money. `400` with the reason, `401` signed out. Shown to `/ops` in the refunds queue as `guest_refund_method` |
 | POST | `/api/auth/login` | Sign in (email + password) |
 | POST | `/api/auth/social` | Demo social sign-in (`google`) |
@@ -75,7 +77,7 @@ npm run dev        # API at http://localhost:4000
 | ANY  | `/api/local/services`, `/api/local/services/[id]`, `/api/local/service-requests`, `/api/local/service-requests/[id]`, `/api/local/host/services`, `/api/local/host/services/[id]/visibility`, `/api/local/host/service-requests` | **410 Gone** — Services were removed 2026-10-20. See *Services were removed* below |
 | GET  | `/api/local/wishlist` | `{listings, listingIds, services: [], serviceIds: []}` — listings only; the two service keys are always empty, kept for old app builds |
 | POST | `/api/local/wishlist` | `{item_type?, item_id, action?: add\|remove\|toggle}` → `{saved}`. `item_type: 'service'` → **410** (`DELETE` the same) |
-| GET  | `/api/local/host/bookings` | The host's reservation inbox — every booking across their listings, **a bare JSON array**, newest first. Not `{bookings}`: iOS decodes `[HostBooking]`, Android `JSONArray(text)`, and the web reads the array through `hostBookingsFrom()`. Carries two host-only columns the shared booking projection withholds — **`host_payout`** (the raw amount owed, before commission) and **`guest_name`** (null when the guest account is gone). 401 unsigned |
+| GET  | `/api/local/host/bookings` | The host's reservation inbox — every booking across their listings, **a bare JSON array**, newest first. Not `{bookings}`: iOS decodes `[HostBooking]`, Android `JSONArray(text)`, and the web reads the array through `hostBookingsFrom()`. Carries three host-only columns the shared booking projection withholds — **`host_payout`** (the raw amount owed, before commission), **`guest_name`** (null when the guest account is gone), and **`guest_phone`** — the guest's number, **`null` until the booking is `confirmed`/`completed`** (never on a pending, rejected or cancelled one; payment is not required — see `GUEST_PHONE_VISIBLE_SQL` in `host-contact-core.ts`). 401 unsigned |
 | GET  | `/api/local/host/listing-gate` | May this host add a listing — `{allowed, code, message, reason}`. Same `code` the create route returns on 403, so the apps can refuse up front. `reason` only on a rejection |
 | GET  | `/api/local/host/commission` | The platform commission — `{rate, percent}` — so the add/edit-listing screens can show a host what guests will pay. Auth required (a guest holding the rate could divide out the host's raw price) |
 | GET  | `/api/local/host/payout-method` | Where QuickIn sends this host's earnings — `{payout_method, payout_ready, is_host}`. `payout_method` is `null` until they add one. Host-only; a guest gets `403 {code:'not_host'}` |
@@ -1049,6 +1051,41 @@ formatter.
 `test/listing-edit.mjs` locks both doors end to end — every zero/negative/non-numeric
 shape 400s on create and on patch, and clearing still 200s.
 
+### A card shows the lowest night: "From X / night" (2 Dec 2026)
+
+A chalet at 5,000 a night, 7,000 on Fri/Sat and 3,000 in September used to show
+**5,000** on every card, because cards read the base `price_per_night`. The ladder above
+decides what a night actually costs, so the card now advertises the **cheapest night the
+ladder produces**, and every client prints it as "From 3,300 EGP / night" (the guest
+figure, commission included).
+
+`GET /api/local/listings`, `GET /api/local/wishlist` and `GET /api/local/wishlists`
+carry a new field, **`from_price`** (guest, commission-inclusive). Single-listing
+reads do not have it, so clients fall back to `price_per_night` when it is missing.
+
+| Rule (user-confirmed) | What it means |
+| --- | --- |
+| Window | Today (Cairo) and the next 364 nights, so every month rate is seen once |
+| Searched dates | With `checkIn` + `checkOut`, the window is **the stay's nights** (`checkOut` itself excluded) |
+| Availability | Only nights not booked (`holdsDatesSql`) and not blocked count |
+| Nothing available | The lowest night **anyway**. A card always has a price |
+| Filter + sort | `minPrice` / `maxPrice` and `price_asc` / `price_desc` act on `from_price`, so the slider means the number on the card |
+
+Every rung is the ladder's own: a pinned calendar day, then weekend, then month, then
+base. The rule lives in `from-price-core.ts`: `fromPriceWindow`, `lowestNightPrice`
+(the TypeScript twin) and `fromPriceRawSql`. The query runs as a `CROSS JOIN LATERAL
+… fp` in `getListings`, so the WHERE and ORDER BY read the same `fp.from_raw` the
+SELECT prints. The markup goes on after the `MIN`, which is safe because it is
+monotone.
+
+**Performance:** the query runs for every listing on every home-page search, so it is
+set-based. Calendar prices are a `LEFT JOIN`, and booked plus blocked spans fold once per
+listing into a `range_agg` multirange that each night is tested against. That is about
+10× faster than per-night `EXISTS` lookups (~0.6 ms per listing locally). It needs
+Postgres 14+.
+
+Tests: `test/unit/from-price-core.test.mjs`.
+
 ## Listing photos live in Blob, not in the database
 
 `listing_images.url` used to hold the photo itself — a `data:image/jpeg;base64,…`
@@ -1159,6 +1196,35 @@ The re-queue UPDATE itself is untouched — it is idempotent, and skipping it wo
 leave a stale `review_note` on the row. Only the notifications are gated, and only
 for a listing that was already in the queue: editing a live listing still tells the
 host why it disappeared and still pings /ops.
+
+## Every account needs a complete profile
+
+Phone + ID became mandatory at signup on 2026-11-13, but only for accounts created
+after that (`users.identity_required`). Since 2026-12-02 **every** account, whenever
+it was created, must have on file: a **full name**, a **phone**, an **ID document**
+(pending counts — the review is the reviewer's move) and, for **approved hosts only**,
+a **payout destination**. The rule is `src/lib/local/profile-completion-core.ts`;
+`getIdentityState` folds `profile_complete` / `profile_missing` into `/api/auth/me` and
+every auth response.
+
+While anything is missing, the clients hold the user on a blocking "Complete your
+profile" screen (with a way out to their existing bookings), and the API refuses
+exactly these NEW actions with `403 { error, code: 'profile_incomplete', missing }`:
+
+| Action | Route |
+|---|---|
+| Book | `POST /api/local/bookings` |
+| Create a listing | `POST /api/local/listings` (and the advisory `GET /api/local/host/listing-gate`) |
+| Republish a listing | `PATCH /api/local/host/listings/:id/visibility` with `is_published: true` (unpublishing is never gated) |
+| Comment / host reply | `POST /api/local/listings/:id/comments`, `PUT …/comments/:commentId/reply` |
+| Apply to host | `POST /api/local/host/apply` |
+
+Work already in flight keeps running: published listings stay live, hosts can still
+accept/decline requests, guests can still pay for and cancel bookings they made.
+A **rejected** ID now blocks booking (`identity_rejected`) for every account, not
+only post-cutover ones. Saving the missing fields through
+`POST /api/local/account/profile-completion` lifts every block at once — there is no
+flag to clear; the state is derived on each read. No migration.
 
 ## Environment
 
@@ -1673,6 +1739,27 @@ FCM push to every registered iOS/Android device, and optionally an email.
 - Push needs Firebase credentials (see `src/lib/local/push.ts`); without them the
   push step no-ops and the in-app + email copies still go out.
 
+## Host event notifications
+
+Three things land on a host as a feed row (the bell / Notifications screen), a
+phone push, and — for approvals — an email. Copy and links live in
+`src/lib/local/host-event-notices-core.ts` (tested by
+`test/unit/host-event-notices-core.test.mjs`); `db.ts` delivers them through
+`deliverHostNotice`. No new endpoint and no migration: they are ordinary
+`notifications` rows.
+
+| Event | Fired by | `type` | Tap opens | Push | Email |
+| --- | --- | --- | --- | --- | --- |
+| Host application approved | `reviewHostApplication` (/ops → Host applications) | `host_approved` | `/host` (or `/verify-id` if the ID wasn't approved with it) | ✅ | ✅ |
+| Host application rejected | same | `host_rejected` | `/account` | ✅ | — |
+| Listing approved | `adminSetListingApproval` (/ops → Listings), `setListingApproval` | `listing_approved` | `/explore/<id>` — the live listing | ✅ | ✅ |
+| Listing rejected | same | `listing_rejected` | `/host/<id>/edit` (dashboard on mobile) | ✅ | — |
+| Guest review | `reviews.ts` | `new_review` | `/explore/<id>#reviews` | ✅ | — |
+| Guest comment | `listing-comments.ts` (unchanged) | `comment` | `/explore/<id>#comments` | ✅ | — |
+
+A notification is marked read when it is tapped (web bell, iOS, Android), via
+`PATCH /api/local/notifications/<id>`; "mark all read" uses `/read-all`.
+
 ## Admin actions are audited
 
 Every staff-gated mutation in this repo now writes a `staff_audit_log` row — it
@@ -1824,8 +1911,18 @@ destination, not a wallet of many — chosen from two:
 | `method` | Fields it carries | `account_ref` (the canonical destination) |
 | --- | --- | --- |
 | `bank_account` | `bank_name` (required), `iban`, `account_number`, `swift_bic`, `branch` | the IBAN, or the account number when there is no IBAN |
-| `instapay` | — | the InstaPay address, e.g. `kareem@instapay` |
+| `instapay` | `instapay_phone` (no name asked) | the Egyptian mobile the InstaPay account is registered to, stored as `01XXXXXXXXX` |
 | `wallet` *(retired)* | `provider` (`vodafone_cash`, `etisalat_cash`, `orange_money`, `we_pay`, `other`) | the wallet number |
+
+**InstaPay is a phone number since 2026-12-02.** `normalizeInstapayPhone()` accepts
+`+20` / `0020` / `20` / local forms and stores `01[0125]XXXXXXXX`; anything else (a
+`name@instapay` address included) is a 400. InstaPay asks for **no payee name** —
+`account_name` is required only for `bank_account`; for InstaPay `savePayoutMethod()`
+fills it from `users.full_name` so /ops still sees who to pay. The body key is
+`instapay_phone`; `instapay_address` is still read so a phone typed into an older build's
+box is accepted. A row saved before then still holds a `name@bank` address:
+`isLegacyInstapay()` flags it and `getPayoutMethod()` reads it as **not set**, so the
+host (or guest, for refunds) must re-enter a phone number. /ops reads the old row as-is.
 
 **`wallet` was retired on 2026-10-20.** `normalizePayoutMethod()` refuses it with
 "Wallet payouts are no longer available…" (older app builds still offer it, so the

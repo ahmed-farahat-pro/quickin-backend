@@ -24,6 +24,9 @@ import {
   normalizeBranch,
   normalizeIban,
   normalizeInstapayAddress,
+  normalizeInstapayPhone,
+  isInstapayPhone,
+  isLegacyInstapay,
   normalizePayoutMethod,
   normalizeSwiftBic,
   payoutDisplay,
@@ -350,13 +353,10 @@ describe('validatePayout', () => {
     )
   })
 
-  test('an InstaPay address is kept whole — it IS the destination', () => {
-    const record = validatePayout({
-      method: 'instapay',
-      account_name: 'Kareem El Adl',
-      instapay_address: 'Kareem@instapay',
-    })
-    assert.equal(record.account_ref, 'kareem@instapay')
+  test('InstaPay takes a phone number and asks for no name', () => {
+    const record = validatePayout({ method: 'instapay', instapay_phone: '+20 101 234 5678' })
+    assert.equal(record.account_ref, '01012345678')
+    assert.equal(record.account_name, '')
     assert.equal(record.provider, '')
     assert.equal(record.iban, '')
     assert.equal(record.bank_name, '')
@@ -379,20 +379,37 @@ describe('validatePayout', () => {
       account_number: '123456789012',
       swift_bic: 'NBEGEGCX',
       branch: 'Zamalek',
-      instapay_address: 'kareem@instapay',
+      instapay_phone: '01012345678',
     })
     assert.equal(record.iban, '')
     assert.equal(record.account_number, '')
     assert.equal(record.bank_name, '')
     assert.equal(record.swift_bic, '')
     assert.equal(record.branch, '')
-    assert.equal(record.account_ref, 'kareem@instapay')
+    assert.equal(record.account_ref, '01012345678')
   })
 
-  test('validates the name before the method-specific fields', () => {
+  test('a bank account still requires the name on the account', () => {
     throwsPayoutError(
-      () => validatePayout({ method: 'instapay', account_name: '', instapay_address: 'k@instapay' }),
+      () => validatePayout({ method: 'bank_account', account_name: '', bank_name: 'Banque Misr', iban: IBAN_EG }),
       /name on the account/i
+    )
+  })
+
+  test('an InstaPay name sent by an older build is kept', () => {
+    const record = validatePayout({ method: 'instapay', account_name: ' Kareem  El Adl ', instapay_phone: '01012345678' })
+    assert.equal(record.account_name, 'Kareem El Adl')
+  })
+
+  test('an older build typing a phone into the address box is accepted', () => {
+    const record = validatePayout({ method: 'instapay', instapay_address: '01112345678' })
+    assert.equal(record.account_ref, '01112345678')
+  })
+
+  test('a name@instapay address is no longer accepted', () => {
+    throwsPayoutError(
+      () => validatePayout({ method: 'instapay', instapay_address: 'kareem@instapay' }),
+      /egyptian mobile/i
     )
   })
 
@@ -524,5 +541,31 @@ describe('isPayoutReady', () => {
     assert.equal(isPayoutReady(undefined), false)
     // A row that somehow lost its destination is not payable either.
     assert.equal(isPayoutReady(rowToPayoutMethod({ method: 'instapay', account_ref: '' })), false)
+  })
+})
+
+describe('normalizeInstapayPhone', () => {
+  test('collapses every Egyptian prefix to the local form', () => {
+    for (const v of ['01012345678', '+201012345678', '00201012345678', '201012345678', '1012345678', '010 1234-5678', '(010) 1234 5678']) {
+      assert.equal(normalizeInstapayPhone(v), '01012345678', v)
+    }
+    assert.equal(normalizeInstapayPhone('01512345678'), '01512345678')
+  })
+
+  test('refuses empty, landline, foreign and short numbers', () => {
+    throwsPayoutError(() => normalizeInstapayPhone(''), /phone number registered/i)
+    for (const v of ['0223456789', '01312345678', '+447911123456', '0101234567', 'kareem@instapay']) {
+      throwsPayoutError(() => normalizeInstapayPhone(v), /egyptian mobile/i)
+    }
+  })
+})
+
+describe('isLegacyInstapay', () => {
+  test('flags only an InstaPay row whose destination is not a phone', () => {
+    assert.equal(isLegacyInstapay({ method: 'instapay', account_ref: 'kareem@instapay' }), true)
+    assert.equal(isLegacyInstapay({ method: 'instapay', account_ref: '01012345678' }), false)
+    assert.equal(isLegacyInstapay({ method: 'bank_account', account_ref: 'EG38...' }), false)
+    assert.equal(isLegacyInstapay(null), false)
+    assert.equal(isInstapayPhone('01212345678'), true)
   })
 })

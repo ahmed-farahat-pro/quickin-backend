@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createBooking, getIdentityState, getUserBookings, submitPaymentProof } from '@/lib/local/db'
 import { bookingIdentityBlock } from '@/lib/local/signup-identity-core'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { getUserFromRequest } from '@/lib/local/auth'
 
 // Bookings API (no Supabase). Auth via Bearer token (mobile) or qk_token cookie (web).
@@ -48,7 +49,18 @@ export async function POST(req: Request) {
     // Accounts created under the signup identity rule may not book while their
     // phone/ID is still owed, or after their ID was rejected (until they re-upload).
     // A pending ID does not stop a booking. `code` is what clients switch on.
-    const identityBlock = bookingIdentityBlock(await getIdentityState(user.id))
+    // Every account — whenever it was created — must have its mandatory profile
+    // information on file (profile-completion-core) before it can book; and a
+    // REJECTED ID blocks booking for every account, not only post-cutover ones.
+    const account = await getIdentityState(user.id)
+    const profileBlock = profileActionBlock(account, 'book')
+    if (profileBlock) {
+      return NextResponse.json(
+        { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
+        { status: 403, headers: CORS }
+      )
+    }
+    const identityBlock = bookingIdentityBlock({ ...account, identity_required: true })
     if (identityBlock) {
       return NextResponse.json({ error: identityBlock.message, code: identityBlock.code }, { status: 403, headers: CORS })
     }

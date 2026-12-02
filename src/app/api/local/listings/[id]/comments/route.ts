@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server'
+import { getIdentityState } from '@/lib/local/db'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { getUserFromRequest, rateLimit } from '@/lib/local/auth'
 import { createListingComment, getListingComments } from '@/lib/local/listing-comments'
 import { COMMENT_RATE_MAX, COMMENT_RATE_WINDOW_MS } from '@/lib/local/listing-comments-core'
@@ -32,6 +34,13 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!user) return NextResponse.json({ error: 'Please sign in to comment' }, { status: 401, headers: CORS })
     // The acknowledge gate a moderator's warning sets — it used to guard chat,
     // and comments are where that conversation moved.
+    const profileBlock = profileActionBlock(await getIdentityState(user.id), 'comment')
+    if (profileBlock) {
+      return NextResponse.json(
+        { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
+        { status: 403, headers: CORS }
+      )
+    }
     const warning = await pendingWarningFor(user.id)
     if (warning) return NextResponse.json(warningGateBody(warning), { status: WARNING_GATE_STATUS, headers: CORS })
     const wait = rateLimit(`comment:${user.id}`, COMMENT_RATE_MAX, COMMENT_RATE_WINDOW_MS)

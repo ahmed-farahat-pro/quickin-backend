@@ -22,6 +22,7 @@ import {
   type CancellationPolicy,
 } from './cancellation-core'
 import { BookingConflictError, holdsDatesSql } from './availability-core'
+import { cairoToday, fromPriceRawSql, fromPriceWindow } from './from-price-core'
 import { resolveResortSelection } from './resorts'
 import { normalizeResortName, validateResortName, REGION_VALUES } from './resort-core'
 import { buildDestinationTree, findRegion, isOtherArea, type DestinationRegion, type SubAreaRow } from './destinations-core'
@@ -41,17 +42,18 @@ import { INBOX_LIMIT, bookingThreadId, mergeInboxThreads, parseThreadId } from '
 import type { InboxThread, InboxThreadRow } from './inbox-core'
 import { sendNotificationEmail } from './mailer'
 import { sendPush } from './push'
+import { hostApplicationNotice, listingDecisionNotice, type HostNotice } from './host-event-notices-core'
 import { isContactBlockedError } from './contentguard'
 import { guardContent, guardSplitContent } from './moderation'
 import { PAYMENT_SETTING_KEYS, normalizePaymentMethod, rowsToPaymentConfig } from './payment-config-core'
 import type { PaymentConfig } from './payment-config-core'
 import { isFlashConfigured } from './flash'
-import { rowToPayoutMethod } from './payout-method-core'
+import { isLegacyInstapay, rowToPayoutMethod } from './payout-method-core'
 import { applicantProfile, type ApplicantProfile } from './host-application-core'
 import { checkName, normalizeName } from './name-policy'
 import { normalizePhone } from './phone-core'
 import { needsIdentityDocuments, normalizeVerificationStatus, revokesListingPrivileges } from './host-verification-core'
-import { HOST_PHONE_VISIBLE_SQL } from './host-contact-core'
+import { GUEST_PHONE_VISIBLE_SQL, HOST_PHONE_VISIBLE_SQL } from './host-contact-core'
 import type { PayoutMethodRecord, PayoutMethodView } from './payout-method-core'
 import {
   COMMISSION_RATE_KEY,
@@ -95,6 +97,7 @@ import {
 import type { ListingCapacityField } from './listing-capacity-policy'
 import { checkOwnershipDoc, ownershipDocProblemMessage } from './ownership-doc-core'
 import { identityState, type IdentityState } from './signup-identity-core'
+import { profileCompletion, type ProfileCompletion } from './profile-completion-core'
 import {
   checkMonthlyPrices,
   checkWeekendPrice,
@@ -107,6 +110,24 @@ import {
 export type { PaymentConfig }
 
 const WEB_URL = process.env.WEB_URL || 'https://quickin-frontend.vercel.app'
+
+/** Feed row + phone push (+ email when the notice carries one) for a host event.
+ *  Best-effort end to end: a failed push or email never undoes the decision. */
+async function deliverHostNotice(userId: string, n: HostNotice): Promise<void> {
+  await createNotification(userId, { type: n.type, title: n.title, body: n.body, link: n.link })
+  await sendPush(userId, { title: n.pushTitle, body: n.pushBody, link: n.link }).catch(() => {})
+  if (!n.email) return
+  try {
+    const { rows } = await pool.query(`SELECT email FROM users WHERE id = $1`, [userId])
+    const to = rows[0]?.email as string | undefined
+    if (to) {
+      await sendNotificationEmail(to, n.email.subject, n.email.heading, n.email.paragraphs,
+        { label: n.email.ctaLabel, url: `${WEB_URL}${n.link}` })
+    }
+  } catch (e) {
+    console.error('host notice email failed (ignored):', e)
+  }
+}
 
 // Look up a user's email for transactional notifications (best-effort).
 async function userEmail(id: string): Promise<string | null> {
@@ -142,6 +163,11 @@ export interface Listing {
    *  price. See LISTING_COLS vs LISTING_COLS_HOST. */
   price_per_night: number
   weekend_price: number | null
+  /** SEARCH/WISHLIST READS ONLY. The lowest guest (commission-inclusive) nightly
+   *  price over the searched stay or the next 12 months, available nights first —
+   *  what a card shows as "From X / night". See from-price-core.ts. Absent on
+   *  single-listing reads; clients fall back to price_per_night. */
+  from_price?: number
   /** Which weekdays `weekend_price` is charged on (0=Sun … 6=Sat), or null when
    *  the host never chose — the ladder then falls back to DEFAULT_WEEKEND_DAYS
    *  (Fri+Sat). NOT a price, so it is identical in both projections: a guest
@@ -321,6 +347,39 @@ const PER_NIGHT_SEASONAL_SQL = perNightSeasonalSql('d')
  */
 const PER_NIGHT_RAW_SQL = sqlWithDatePrice('d', PER_NIGHT_SEASONAL_SQL)
 
+/** This listing's taken spans as half-open dateranges (column `r`) — accepted
+ *  bookings (holdsDatesSql) and host blocks, clipped to [$start, $end]. Same
+ *  rule as getListingCalendar's 'booked'/'blocked'. For fromPriceRawSql. */
+function takenRangesSql(startParam: number, endParam: number): string {
+  return `SELECT daterange(b.check_in, b.check_out) AS r FROM bookings b
+           WHERE b.listing_id = l.id AND ${holdsDatesSql('b')}
+             AND b.check_out > $${startParam}::date AND b.check_in <= $${endParam}::date
+          UNION ALL
+          SELECT daterange(bd.start_date, bd.end_date) FROM listing_blocked_dates bd
+           WHERE bd.listing_id = l.id
+             AND bd.end_date > $${startParam}::date AND bd.start_date <= $${endParam}::date`
+}
+
+/**
+ * `CROSS JOIN LATERAL` exposing `fp.from_raw` — the listing's lowest RAW nightly
+ * price over the nights [$startParam, $endParam], available nights first. See
+ * from-price-core.ts. A LATERAL rather than a column so the price filter and the
+ * price sort can read the very same figure the card shows. COALESCEd to the base
+ * price so a listing can never come back priceless.
+ */
+export function fromPriceLateral(startParam: number, endParam: number): string {
+  const raw = fromPriceRawSql({
+    startExpr: `$${startParam}`,
+    endExpr: `$${endParam}`,
+    seasonalSql: PER_NIGHT_SEASONAL_SQL,
+    takenRangesSql: takenRangesSql(startParam, endParam),
+  })
+  return `CROSS JOIN LATERAL (SELECT COALESCE(${raw}, l.price_per_night) AS from_raw) fp`
+}
+
+/** The guest-facing "From" price column; needs fromPriceLateral in scope. */
+export const FROM_PRICE_COL = `${sqlWithCommission('fp.from_raw')}::float8 AS from_price`
+
 /** Mark up every entry of the monthly_prices jsonb map, dropping junk values. */
 const MONTHLY_GUEST_SQL = `COALESCE((
     SELECT jsonb_object_agg(mp.k, ${sqlWithCommission('mp.v::numeric')})
@@ -421,7 +480,10 @@ export const LISTING_COLS_HOST = `
 
 export async function getListings(filters: SearchFilters = {}): Promise<Listing[]> {
   const where: string[] = ['l.is_published = true']
-  const params: unknown[] = []
+  // $1/$2: the nights the card's "From" price is taken over — the searched stay,
+  // or the next 12 months. See from-price-core.ts.
+  const win = fromPriceWindow(cairoToday(Date.now()), filters.checkIn, filters.checkOut)
+  const params: unknown[] = [win.start, win.end]
 
   // Free text: match the term across title, location, region and country, so
   // "north coast" surfaces a whole area AND a property name still finds it.
@@ -458,16 +520,16 @@ export async function getListings(filters: SearchFilters = {}): Promise<Listing[
     params.push(Math.floor(filters.guests))
     where.push(`COALESCE(l.max_guests, 0) >= $${params.length}`)
   }
-  // Price filters compare against the COMMISSION-INCLUSIVE price — a guest who
-  // drags the slider to 3,000 means the number they see on the card, not the
-  // host's raw price underneath it.
+  // Price filters compare against the COMMISSION-INCLUSIVE "From" price — a
+  // guest who drags the slider to 3,000 means the number they see on the card
+  // ("From 3,000"), not the base rate or the host's raw price underneath it.
   if (Number.isFinite(filters.minPrice as number) && (filters.minPrice as number) >= 0) {
     params.push(filters.minPrice)
-    where.push(`${sqlWithCommission('l.price_per_night')} >= $${params.length}`)
+    where.push(`${sqlWithCommission('fp.from_raw')} >= $${params.length}`)
   }
   if (Number.isFinite(filters.maxPrice as number) && (filters.maxPrice as number) > 0) {
     params.push(filters.maxPrice)
-    where.push(`${sqlWithCommission('l.price_per_night')} <= $${params.length}`)
+    where.push(`${sqlWithCommission('fp.from_raw')} <= $${params.length}`)
   }
   if (filters.propertyType && filters.propertyType.trim()) {
     params.push(filters.propertyType.trim())
@@ -505,9 +567,9 @@ export async function getListings(filters: SearchFilters = {}): Promise<Listing[
     )`)
   }
 
-  // Sorting stays on the raw column: the markup is a monotone non-decreasing
-  // transform of it, so the guest-visible order is identical and this keeps any
-  // index on price_per_night usable.
+  // Price sorts use the raw "From" price: the markup is a monotone
+  // non-decreasing transform of it, so the guest-visible order is identical.
+  // Sorting by the base column instead would put "From 3,000" after "From 4,000".
   //
   // `recommended` — the default, so this is what most guests actually see — is
   // the performance ranking: guest ratings (shrunk, so one 5★ can't top a body
@@ -515,15 +577,16 @@ export async function getListings(filters: SearchFilters = {}): Promise<Listing[
   // See ranking-core.ts. It replaced `is_guest_favorite DESC, created_at DESC`,
   // which is now folded in as a small bonus and the tie-break.
   const ORDER: Record<string, string> = {
-    price_asc: 'l.price_per_night ASC, l.created_at DESC',
-    price_desc: 'l.price_per_night DESC, l.created_at DESC',
+    price_asc: 'fp.from_raw ASC, l.created_at DESC',
+    price_desc: 'fp.from_raw DESC, l.created_at DESC',
     newest: 'l.created_at DESC',
     recommended: sqlRankingOrderBy('l'),
   }
   const orderBy = ORDER[filters.sort ?? 'recommended'] ?? ORDER.recommended
 
   const { rows } = await pool.query(
-    `SELECT ${LISTING_COLS} FROM listings l
+    `SELECT ${LISTING_COLS}, ${FROM_PRICE_COL} FROM listings l
+     ${fromPriceLateral(1, 2)}
      WHERE ${where.join(' AND ')}
      ORDER BY ${orderBy}`,
     params
@@ -1623,21 +1686,12 @@ export async function setListingApproval(
   const r = rows[0]
   if (!r) return null
   if (r.host_id) {
-    await createNotification(r.host_id, {
-      type: approve ? 'listing_approved' : 'listing_rejected',
-      title: approve ? 'Your listing is live 🎉' : 'Listing needs changes',
-      // Composed from the SAME normalized note that was just stored, so the
-      // notification and the reason on the host's dashboard can never disagree.
-      body: approve
-        ? `“${r.title}” has been approved and is now visible to guests.`
-        : listingRejectionMessage(r.title, reviewNote),
-      link: '/host',
-    })
-    await sendPush(r.host_id, {
-      title: approve ? 'Listing approved 🎉' : 'Listing not approved',
-      body: r.title,
-      link: '/host',
-    })
+    // Rejection reason composed from the SAME normalized note that was just
+    // stored, so the notification and the badge on /host can never disagree.
+    await deliverHostNotice(r.host_id, listingDecisionNotice(
+      approve ? 'approve' : 'reject', r.id, r.title,
+      approve ? undefined : listingRejectionMessage(r.title, reviewNote),
+    ))
   }
   return getListingById(listingId, { asHost: true })
 }
@@ -3250,6 +3304,9 @@ export interface HostBookingRow extends Booking {
   host_payout: number
   /** The guest's full name; null when the account is gone or never set one. */
   guest_name: string | null
+  /** The guest's phone — non-null only once the booking is confirmed/completed
+   *  (host-contact-core → GUEST_PHONE_VISIBLE_SQL). Never on a pending request. */
+  guest_phone: string | null
 }
 
 /** All bookings across a host's listings (host "requests" view). Host-only, so
@@ -3264,7 +3321,10 @@ export async function getHostBookings(hostUserId: string): Promise<HostBookingRo
     // LEFT JOIN, not JOIN: a deleted guest account must not delete the host's
     // record of the stay — the row stays, the name reads null.
     `SELECT ${BOOKING_COLS}, b.total_price::float8 AS host_payout,
-            gu.full_name AS guest_name
+            gu.full_name AS guest_name,
+            -- The guest's number, released to the host only once the booking is
+            -- confirmed (see host-contact-core). NULL on pending/rejected/cancelled.
+            CASE WHEN ${GUEST_PHONE_VISIBLE_SQL} THEN NULLIF(gu.phone, '') END AS guest_phone
        FROM bookings b
        JOIN listings l ON l.id = b.listing_id
        LEFT JOIN users gu ON gu.id = b.user_id
@@ -3704,7 +3764,7 @@ export async function getHostState(userId: string): Promise<HostState> {
 
 /** Spread the host fields onto a user payload so login / verify-otp / social all
  *  return exactly the shape /api/auth/me does. */
-export async function withHostState<T extends { id: string }>(user: T): Promise<T & HostState & IdentityState> {
+export async function withHostState<T extends { id: string }>(user: T): Promise<T & HostState & AccountIdentityState> {
   const [host, identity] = await Promise.all([getHostState(user.id), getIdentityState(user.id)])
   return { ...user, ...host, ...identity }
 }
@@ -3713,29 +3773,76 @@ export async function withHostState<T extends { id: string }>(user: T): Promise<
  *  /api/auth/me and every auth response, and read by the booking gate. On a DB
  *  without users.identity_required (42703) every account reads as not required,
  *  which is exactly the pre-cutover behaviour. */
-export async function getIdentityState(userId: string): Promise<IdentityState> {
+export async function getIdentityState(userId: string): Promise<AccountIdentityState> {
   const verification = await getVerificationStatusFromTable(userId)
   let required = false
   let phone: string | null = null
+  let fullName: string | null = null
+  let isHost = false
   if (isUuid(userId)) {
     try {
       const { rows } = await pool.query(
-        `SELECT COALESCE(identity_required, false) AS required, phone FROM users WHERE id = $1`,
+        `SELECT COALESCE(identity_required, false) AS required, phone, full_name,
+                (COALESCE(is_host, false) = true OR role = 'host') AS is_host
+           FROM users WHERE id = $1`,
         [userId]
       )
       required = Boolean(rows[0]?.required)
       phone = rows[0]?.phone ?? null
+      fullName = rows[0]?.full_name ?? null
+      isHost = Boolean(rows[0]?.is_host)
     } catch (err) {
       if ((err as { code?: string }).code !== '42703') throw err
+      // Pre-migration DB: identity_required is absent — read the rest without it.
+      const { rows } = await pool.query(
+        `SELECT phone, full_name, (COALESCE(is_host, false) = true OR role = 'host') AS is_host
+           FROM users WHERE id = $1`,
+        [userId]
+      )
+      phone = rows[0]?.phone ?? null
+      fullName = rows[0]?.full_name ?? null
+      isHost = Boolean(rows[0]?.is_host)
     }
   }
-  return identityState({
-    identityRequired: required,
-    phone,
-    verificationStatus: verification.status,
-    verificationNote: verification.notes,
-  })
+  // Only approved hosts owe a payout destination — skip the read for everyone else.
+  const hasPayout = isHost ? (await getPayoutMethod(userId)) !== null : false
+  return {
+    ...identityState({
+      identityRequired: required,
+      phone,
+      verificationStatus: verification.status,
+      verificationNote: verification.notes,
+    }),
+    ...profileCompletion({
+      fullName,
+      phone,
+      verificationStatus: verification.status,
+      isHost,
+      hasPayout,
+    }),
+  }
 }
+
+/** Save the name and/or phone a "Complete your profile" request carried
+ *  (profile-completion.ts already validated + normalized them). Deliberately does
+ *  NOT set identity_required: that flag marks post-cutover signups only. */
+export async function saveProfileBasics(
+  userId: string,
+  f: { fullName?: string; phone?: string }
+): Promise<void> {
+  if (!isUuid(userId)) throw new Error('Invalid user')
+  if (f.fullName === undefined && f.phone === undefined) return
+  await pool.query(
+    `UPDATE users
+        SET full_name = COALESCE($2, full_name),
+            phone     = COALESCE($3, phone)
+      WHERE id = $1`,
+    [userId, f.fullName ?? null, f.phone ?? null]
+  )
+}
+
+/** The signup identity fields plus the profile-completion fields every account carries. */
+export type AccountIdentityState = IdentityState & ProfileCompletion
 
 /** The signed-in user's application, or null when they never applied. */
 export async function getHostApplication(userId: string): Promise<HostApplication | null> {
@@ -3942,23 +4049,7 @@ export async function reviewHostApplication(appId: string, action: 'approve' | '
   } finally {
     client.release()
   }
-  if (action === 'approve') {
-    await createNotification(uid, {
-      type: 'host',
-      title: 'You are now a host!',
-      body: verifiedIdentity
-        ? 'Your host application and identity documents were approved — you can now list your space and accept guests.'
-        : 'Your host application was approved. Verify your identity to start publishing listings.',
-      link: verifiedIdentity ? '/host' : '/verify-id',
-    })
-  } else {
-    await createNotification(uid, {
-      type: 'host',
-      title: 'Host application update',
-      body: note ? `Your application needs attention: ${note}` : 'Your host application was not approved this time.',
-      link: '/account',
-    })
-  }
+  await deliverHostNotice(uid, hostApplicationNotice(action, { verifiedIdentity, note }))
 }
 
 // ---- The host listing gate ---------------------------------------------------
@@ -4025,7 +4116,7 @@ export async function submitVerificationImages(args: {
    *  'host_application' (filed with a become-a-host application) or 'signup'
    *  (filed with the account itself, signup-identity-core). /ops shows it,
    *  and it is the same vocabulary the web writes. */
-  source?: 'manual' | 'host_application' | 'signup'
+  source?: 'manual' | 'host_application' | 'signup' | 'profile_completion'
 }): Promise<VerificationTableState> {
   const { userId, front, back = null, idNumber = null, fullName = null, docType = null, source = 'manual' } = args
   if (!isUuid(userId)) throw new Error('Invalid user')
@@ -4497,7 +4588,10 @@ export async function getPayoutMethod(userId: string): Promise<PayoutMethodView 
          FROM host_payout_methods WHERE user_id = $1`,
       [userId]
     )
-    return rowToPayoutMethod(rows[0] ?? null)
+    const view = rowToPayoutMethod(rows[0] ?? null)
+    // A pre-2026-12-02 InstaPay row holds a name@bank address, not a phone:
+    // read as "none set" so the host/guest is made to re-enter a phone number.
+    return isLegacyInstapay(view) ? null : view
   } catch (e) {
     // The table is absent until migrate-payout-methods.mjs runs. Read as "none
     // set" rather than 500ing the whole profile over a feature the host has not
@@ -4523,7 +4617,10 @@ export async function savePayoutMethod(
   const { rows } = await pool.query(
     `INSERT INTO host_payout_methods
        (user_id, method, account_name, account_ref, bank_name, iban, account_number, swift_bic, branch, provider)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     VALUES ($1, $2,
+             -- InstaPay asks for no payee name: fall back to the profile's, so /ops still sees who to pay.
+             COALESCE(NULLIF($3::text, ''), (SELECT COALESCE(u.full_name, '') FROM users u WHERE u.id = $1), ''),
+             $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (user_id) DO UPDATE
         SET method         = EXCLUDED.method,
             account_name   = EXCLUDED.account_name,
@@ -5459,24 +5556,12 @@ export async function adminSetListingApproval(
   const row = rows[0] as { host_id: string | null; title: string | null } | undefined
   if (!row) throw new Error('Listing not found')
   if (!row.host_id) return
-  const title = row.title || 'Your listing'
-  if (action === 'approve') {
-    await createNotification(row.host_id, {
-      type: 'listing',
-      title: 'Listing approved 🎉',
-      body: `"${title}" was approved and is now live — guests can find and book it.`,
-      link: '/host',
-    })
-  } else {
-    await createNotification(row.host_id, {
-      type: 'listing',
-      title: 'Listing needs changes',
-      body: // Composed from the SAME normalized note that was just stored, so the
-      // notification and the reason on /host can never word it differently.
-      listingRejectionMessage(title, reviewNote),
-      link: '/host',
-    })
-  }
+  // The rejection reason is composed from the SAME normalized note that was just
+  // stored, so the notification and the reason on /host can never word it differently.
+  await deliverHostNotice(row.host_id, listingDecisionNotice(
+    action, id, row.title,
+    action === 'reject' ? listingRejectionMessage(row.title || 'Your listing', reviewNote) : undefined,
+  ))
 }
 
 /** Publish / unpublish a listing.
@@ -6790,13 +6875,16 @@ export async function countActiveSuperAdmins(excludeId?: string): Promise<number
 /** The user's saved listings (same row shape as getListings, incl. a primary image_url). */
 export async function getWishlistListings(userId: string): Promise<Listing[]> {
   if (!isUuid(userId)) return []
+  // $2/$3: the card's "From" window — the next 12 months (no dates here).
+  const win = fromPriceWindow(cairoToday(Date.now()))
   const { rows } = await pool.query(
-    `SELECT ${LISTING_COLS},
+    `SELECT ${LISTING_COLS}, ${FROM_PRICE_COL},
             (SELECT url FROM listing_images li WHERE li.listing_id = l.id ORDER BY li."order" LIMIT 1) AS image_url
        FROM saved_listings w JOIN listings l ON l.id = w.listing_id
+       ${fromPriceLateral(2, 3)}
       WHERE w.user_id = $1
       ORDER BY w.created_at DESC`,
-    [userId]
+    [userId, win.start, win.end]
   )
   return rows as Listing[]
 }

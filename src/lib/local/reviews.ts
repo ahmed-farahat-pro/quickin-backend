@@ -1,6 +1,7 @@
 import { pool } from './pool'
 import { createNotification } from './notifications'
 import { sendPush } from './push'
+import { newReviewNotice } from './host-event-notices-core'
 import { guardContent } from './moderation'
 
 // Reviews & star ratings. A guest may review a stay only AFTER it's done
@@ -81,14 +82,10 @@ export async function createReview(args: {
   const host = await pool.query(`SELECT host_id, title FROM listings WHERE id = $1`, [b.listing_id])
   const hostId = host.rows[0]?.host_id as string | undefined
   if (hostId) {
-    const title = host.rows[0]?.title ?? 'your listing'
-    await createNotification(hostId, {
-      type: 'new_review',
-      title: 'New review',
-      body: `You received a ${rating}★ review on “${title}”.`,
-      link: '/host',
-    })
-    await sendPush(hostId, { title: 'New review ⭐', body: `${rating}★ on “${title}”`, link: '/host' })
+    // Tapping opens the listing at its reviews (#reviews), not the dashboard.
+    const n = newReviewNotice(b.listing_id, host.rows[0]?.title, rating)
+    await createNotification(hostId, { type: n.type, title: n.title, body: n.body, link: n.link })
+    await sendPush(hostId, { title: n.pushTitle, body: n.pushBody, link: n.link })
   }
 
   return { ...(ins.rows[0] as Review), reviewer_name: null }

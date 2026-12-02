@@ -1,7 +1,9 @@
 // Host payout methods — where Quick In sends a host's earnings.
 //
-// A host picks exactly ONE preferred destination from two: a bank account or an
-// InstaPay address. This module validates what they submit and derives the
+// A host picks exactly ONE preferred destination from two: a bank account or
+// InstaPay. Since 2026-12-02 InstaPay is identified by the Egyptian mobile number
+// the account is registered to, not a name@bank address, and asks for no payee
+// name — the server fills that in from the profile (see savePayoutMethod). This module validates what they submit and derives the
 // one-liner their profile shows back, so the same rules apply on the website, on
 // iOS and on Android.
 //
@@ -143,7 +145,9 @@ export interface PayoutMethodInput {
   account_number?: unknown
   swift_bic?: unknown
   branch?: unknown
-  /** instapay */
+  /** instapay — the mobile number the InstaPay account is registered to. */
+  instapay_phone?: unknown
+  /** instapay, legacy field name: still read so a phone typed into an older build's box is accepted. */
   instapay_address?: unknown
 }
 
@@ -179,7 +183,8 @@ export function normalizePayoutMethod(v: unknown): ChoosablePayoutMethod {
   return s as ChoosablePayoutMethod
 }
 
-/** The account holder's name. Required for every method — a transfer needs a payee. */
+/** The account holder's name. Required for a bank account — a transfer needs a payee.
+ *  InstaPay does not ask for it (see validatePayout). */
 export function normalizeAccountName(v: unknown): string {
   const s = String(v ?? '').trim().replace(/\s+/g, ' ')
   if (!s) throw new PayoutMethodError('Enter the name on the account')
@@ -285,7 +290,8 @@ export function formatIban(v: unknown): string {
 }
 
 /**
- * An InstaPay address, e.g. `kareem@instapay` or `kareem@banquemisr`. Lower-cased
+ * LEGACY (before 2026-12-02 InstaPay took a phone number): an InstaPay address,
+ * e.g. `kareem@instapay` or `kareem@banquemisr`. Lower-cased
  * because InstaPay addresses are case-insensitive and a stray capital would make
  * the same destination look like two different ones in /ops.
  */
@@ -297,6 +303,39 @@ export function normalizeInstapayAddress(v: unknown): string {
     throw new PayoutMethodError('An InstaPay address looks like name@instapay')
   }
   return s
+}
+
+/**
+ * The mobile number an InstaPay account is registered to. InstaPay is Egyptian,
+ * so this must be an Egyptian mobile (010 / 011 / 012 / 015 + 8 digits); +20,
+ * 0020 and a bare 20 prefix all collapse to the local `01XXXXXXXXX` form so one
+ * number is never stored two ways.
+ */
+export function normalizeInstapayPhone(v: unknown): string {
+  let s = String(v ?? '').replace(/[\s\-().]/g, '')
+  if (!s) throw new PayoutMethodError('Enter the phone number registered to your InstaPay')
+  if (s.startsWith('+')) s = s.slice(1)
+  if (s.startsWith('00')) s = s.slice(2)
+  if (/^20\d{10}$/.test(s)) s = '0' + s.slice(2)
+  if (/^1[0125]\d{8}$/.test(s)) s = '0' + s
+  if (!/^01[0125]\d{8}$/.test(s)) {
+    throw new PayoutMethodError('Enter an Egyptian mobile number, like 01012345678')
+  }
+  return s
+}
+
+/** True for an InstaPay number in the stored shape — a legacy name@bank address is not. */
+export function isInstapayPhone(v: unknown): boolean {
+  return /^01[0125]\d{8}$/.test(String(v ?? ''))
+}
+
+/**
+ * An InstaPay row saved before 2026-12-02 holds a name@bank address. Those are
+ * treated as NOT SET on the host's / guest's own screens so they are made to
+ * re-enter a phone number; /ops still reads the old row as-is.
+ */
+export function isLegacyInstapay(record: { method?: unknown; account_ref?: unknown } | null | undefined): boolean {
+  return Boolean(record && record.method === 'instapay' && !isInstapayPhone(record.account_ref))
 }
 
 const EMPTY_BANK = { bank_name: '', iban: '', account_number: '', swift_bic: '', branch: '' }
@@ -311,9 +350,9 @@ const EMPTY_BANK = { bank_name: '', iban: '', account_number: '', swift_bic: '',
  */
 export function validatePayout(input: PayoutMethodInput): PayoutMethodRecord {
   const method = normalizePayoutMethod(input.method)
-  const account_name = normalizeAccountName(input.account_name)
 
   if (method === 'bank_account') {
+    const account_name = normalizeAccountName(input.account_name)
     const bank_name = normalizeBankName(input.bank_name)
     const iban = normalizeIban(input.iban)
     const account_number = normalizeAccountNumber(input.account_number)
@@ -336,10 +375,14 @@ export function validatePayout(input: PayoutMethodInput): PayoutMethodRecord {
     }
   }
 
+  // InstaPay asks for no name: an older build may still send one, which is kept;
+  // otherwise savePayoutMethod fills it from the profile's full name.
+  const typedName = String(input.account_name ?? '').trim().replace(/\s+/g, ' ')
+  const phone = input.instapay_phone ?? input.instapay_address
   return {
     method,
-    account_name,
-    account_ref: normalizeInstapayAddress(input.instapay_address),
+    account_name: typedName.slice(0, MAX_ACCOUNT_NAME_CHARS),
+    account_ref: normalizeInstapayPhone(phone),
     ...EMPTY_BANK,
     provider: '',
   }

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
-import { getListings, createListing, getListingGateState, isListingInputError } from '@/lib/local/db'
+import { getListings, createListing, getListingGateState, getIdentityState, isListingInputError } from '@/lib/local/db'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { checkListingPin, listingPinProblemMessage } from '@/lib/local/listing-geo-policy'
 import { getUserFromRequest } from '@/lib/local/auth'
 import { canPublishListing } from '@/lib/local/host-verification-core'
@@ -82,6 +83,13 @@ export async function POST(req: Request) {
         : canPublishListing(await getListingGateState(user.id))
     if (!gate.allowed) {
       return NextResponse.json({ error: gate.message, code: gate.code }, { status: 403, headers: CORS })
+    }
+    // Mandatory profile information (profile-completion-core) — staff are exempt.
+    if (user.role !== 'admin') {
+      const block = profileActionBlock(await getIdentityState(user.id), 'create_listing')
+      if (block) {
+        return NextResponse.json({ error: block.message, code: block.code, missing: block.missing }, { status: 403, headers: CORS })
+      }
     }
     const b = await req.json()
     const listing = await createListing(user.id, {

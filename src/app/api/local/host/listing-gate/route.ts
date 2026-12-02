@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getUserFromRequest } from '@/lib/local/auth'
-import { getListingGateState, getVerificationNote } from '@/lib/local/db'
+import { getIdentityState, getListingGateState, getVerificationNote } from '@/lib/local/db'
+import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { canPublishListing } from '@/lib/local/host-verification-core'
 
 // GET /api/local/host/listing-gate (Bearer) → { allowed, code, message, reason }
@@ -41,6 +42,17 @@ export async function GET(req: Request) {
       )
     }
     const gate = canPublishListing(await getListingGateState(user.id))
+    // Host + ID pass, but the profile still owes mandatory information
+    // (profile-completion-core): report that as the refusal, same as POST does.
+    if (gate.allowed) {
+      const block = profileActionBlock(await getIdentityState(user.id), 'create_listing')
+      if (block) {
+        return NextResponse.json(
+          { allowed: false, code: block.code, message: block.message, missing: block.missing, reason: null },
+          { headers: CORS }
+        )
+      }
+    }
     // Only on a rejection: that is the one refusal the host can act on, and the
     // note was written for them.
     const reason = gate.code === 'verification_rejected' ? await getVerificationNote(user.id) : null
