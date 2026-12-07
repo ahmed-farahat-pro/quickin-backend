@@ -68,6 +68,8 @@ const FIELD_KEYS: Record<keyof ListingPatch, string[]> = {
   weekly_discount: ['weekly_discount', 'weeklyDiscount'],
   monthly_discount: ['monthly_discount', 'monthlyDiscount'],
   cancellation_policy: ['cancellation_policy', 'cancellationPolicy'],
+  check_in_time: ['check_in_time', 'checkInTime'],
+  check_out_time: ['check_out_time', 'checkOutTime'],
 }
 
 /** Pick out only the fields the caller actually sent — an omitted key keeps its

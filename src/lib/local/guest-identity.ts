@@ -11,6 +11,7 @@ import {
   type GuestFileRows,
   type IdNumberSource,
 } from './guest-identity-core'
+import { countryForPhone } from './phone-country-core'
 
 const isUuid = (v: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
@@ -21,6 +22,9 @@ const TS = (col: string) => `to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH
  *  on its own: the phone and number are masked, the files are references. */
 export interface GuestIdentityView {
   phone_masked: string | null
+  /** ISO country of the phone from its dialing code ("EG") — the mask hides the
+   *  code, and a country is not the number. Null when it can't be read. */
+  phone_country: string | null
   id_number_masked: string | null
   id_number_source: IdNumberSource | null
   doc_type: string | null
@@ -124,6 +128,7 @@ export async function adminGetGuestIdentity(userId: string): Promise<GuestIdenti
   const docType = core.latest?.doc_type ?? null
   return {
     phone_masked: maskTail(core.phone),
+    phone_country: countryForPhone(core.phone)?.iso ?? null,
     id_number_masked: picked ? maskTail(picked.value) : null,
     id_number_source: picked?.source ?? null,
     doc_type: docType,

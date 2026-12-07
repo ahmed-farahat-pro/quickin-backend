@@ -18,6 +18,8 @@ import {
   isHostedImageUrl,
   isImageDataUrl,
   listingImageBlobPath,
+  MAX_LISTING_PHOTOS,
+  fitsPhotoCap,
   parseImageDataUrl,
 } from '../../src/lib/local/listing-image-core.ts'
 
@@ -110,5 +112,24 @@ describe('listingImageBlobPath', () => {
     for (const bad of ['../../etc', 'jpg?x=1', 'j/pg', '', 'toolongext']) {
       assert.equal(listingImageBlobPath(LISTING_ID, bad), `listings/${LISTING_ID}/photo.bin`)
     }
+  })
+})
+
+describe('MAX_LISTING_PHOTOS / fitsPhotoCap', () => {
+  test('a listing holds up to 15 photos', () => {
+    assert.equal(MAX_LISTING_PHOTOS, 15)
+  })
+
+  test('a create or append may fill the cap exactly, never pass it', () => {
+    assert.equal(fitsPhotoCap(0, 15), true)
+    assert.equal(fitsPhotoCap(0, 16), false)
+    assert.equal(fitsPhotoCap(10, 5), true)
+    assert.equal(fitsPhotoCap(10, 6), false)
+    assert.equal(fitsPhotoCap(15, 0), true)
+    assert.equal(fitsPhotoCap(15, 1), false)
+  })
+
+  test('the old cap of 10 no longer refuses an 11th photo', () => {
+    assert.equal(fitsPhotoCap(10, 1), true)
   })
 })

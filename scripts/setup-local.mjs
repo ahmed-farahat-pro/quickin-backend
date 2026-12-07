@@ -89,6 +89,7 @@ const MIGRATIONS = [
   'migrate-listing-review-note.mjs',
   'migrate-flash.mjs',
   'migrate-host-response-alerts.mjs',
+  'migrate-check-times.mjs',
 ]
 
 const pool = new pg.Pool({ connectionString: url, ssl: isLocal ? false : { rejectUnauthorized: false } })

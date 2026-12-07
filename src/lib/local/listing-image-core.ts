@@ -121,3 +121,22 @@ export function listingImageBlobPath(listingId: string, ext: string): string {
   const safeExt = /^[a-z0-9]{1,5}$/i.test(ext) ? ext.toLowerCase() : 'bin'
   return `${BLOB_PREFIX}/${listingId}/photo.${safeExt}`
 }
+
+/**
+ * The most photos one listing may hold — counted across the create and every
+ * later append alike, and enforced by db.ts on create, on a full photo-set
+ * replacement (PATCH) and on `POST /api/local/listings/:id/images`.
+ *
+ * Raised from 10 to 15 on 2026-12-07. The 4.5 MB request wall is NOT what this
+ * protects: the clients split the upload into byte-budgeted requests, so more
+ * photos only means more append round trips. KEEP IN SYNC with the clients —
+ * web `MAX_WEB_LISTING_PHOTOS`, iOS `HostService.maxListingPhotos`, Android
+ * `MAX_LISTING_PHOTOS` — which disable "Add photos" at the same number.
+ */
+export const MAX_LISTING_PHOTOS = 15
+
+/** Whether a listing that already holds `existing` photos may take `adding`
+ *  more without going over MAX_LISTING_PHOTOS. */
+export function fitsPhotoCap(existing: number, adding: number): boolean {
+  return existing + adding <= MAX_LISTING_PHOTOS
+}

@@ -148,3 +148,47 @@ export function newReviewNotice(listingId: string, listingTitle: string | null |
     link: listingReviewsLink(listingId),
   }
 }
+
+/**
+ * "1 guest" / "N guests" — the headcount a host sees on a booking request.
+ * Anything that isn't a positive whole number reads as 1: a booking always has
+ * at least one guest (createBooking floors adults at 1).
+ */
+export function guestCountLabel(guests: unknown): string {
+  const n = Math.floor(Number(guests))
+  const count = Number.isFinite(n) && n >= 1 ? n : 1
+  return count === 1 ? '1 guest' : `${count} guests`
+}
+
+/**
+ * A guest requested one of the host's listings (createBooking). The headcount
+ * leads every channel — in-app, push and email — so the host knows how many
+ * people are coming before opening the request.
+ */
+export function bookingRequestNotice(input: {
+  guests: unknown
+  listingTitle: string | null | undefined
+  checkIn: string
+  checkOut: string
+}): HostNotice {
+  const who = guestCountLabel(input.guests)
+  const title = (input.listingTitle ?? '').toString().trim() || 'your listing'
+  return {
+    type: 'booking_request',
+    title: 'New booking request',
+    body: `${who} requested ${title}`,
+    pushTitle: 'New booking request',
+    pushBody: `${who} · ${title} · ${input.checkIn} → ${input.checkOut}`,
+    link: '/host',
+    email: {
+      subject: 'New booking request — Quick In',
+      heading: 'You have a new booking request',
+      paragraphs: [
+        `${who} requested <strong>${title}</strong>.`,
+        `Dates: ${input.checkIn} → ${input.checkOut}.`,
+        'Open your host dashboard to confirm or decline.',
+      ],
+      ctaLabel: 'Open host dashboard',
+    },
+  }
+}

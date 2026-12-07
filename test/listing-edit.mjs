@@ -264,8 +264,8 @@ async function host(email) {
   chk(added.b.approval_status === 'pending' && (await state()) === 'pending/false', 'adding a photo re-queues for review')
 
   await approve()
-  const over = await req('POST', `/api/local/listings/${id}/images`, t, { images: Array.from({ length: 6 }, (_, i) => `https://example.com/over-${i}.jpg`) })
-  chk(over.s === 400, 'more than 10 photos -> 400')
+  const over = await req('POST', `/api/local/listings/${id}/images`, t, { images: Array.from({ length: 11 }, (_, i) => `https://example.com/over-${i}.jpg`) })
+  chk(over.s === 400, 'more than 15 photos -> 400')
   chk((await one(`select count(*)::int c from listing_images where listing_id=$1`, [id])).c === 5, 'rejected add inserted nothing (rolled back)')
   chk((await state()) === 'approved/true', 'a rejected add does not re-queue')
   chk((await req('POST', `/api/local/listings/${id}/images`, t2, { images: ['https://example.com/x.jpg'] })).s === 403, 'another host cannot add photos -> 403')

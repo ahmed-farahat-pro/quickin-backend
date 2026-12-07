@@ -120,6 +120,8 @@ export async function POST(req: Request) {
       // the absent one may be answered with Fri+Sat.
       weekendDays: b.weekend_days ?? b.weekendDays,
       monthlyPrices: b.monthly_prices ?? b.monthlyPrices,
+      checkInTime: b.check_in_time ?? b.checkInTime,
+      checkOutTime: b.check_out_time ?? b.checkOutTime,
     })
     // A pin that disagrees with the country/region the host chose is reported,
     // never refused — a bounding box must not be the reason a real property can't

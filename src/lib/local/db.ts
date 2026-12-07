@@ -44,7 +44,7 @@ import { INBOX_LIMIT, bookingThreadId, mergeInboxThreads, parseThreadId } from '
 import type { InboxThread, InboxThreadRow } from './inbox-core'
 import { sendNotificationEmail } from './mailer'
 import { sendPush } from './push'
-import { hostApplicationNotice, listingDecisionNotice, type HostNotice } from './host-event-notices-core'
+import { bookingRequestNotice, hostApplicationNotice, listingDecisionNotice, type HostNotice } from './host-event-notices-core'
 import { isContactBlockedError } from './contentguard'
 import { guardContent, guardSplitContent } from './moderation'
 import { PAYMENT_SETTING_KEYS, normalizePaymentMethod, rowsToPaymentConfig } from './payment-config-core'
@@ -100,6 +100,13 @@ import type { ListingCapacityField } from './listing-capacity-policy'
 import { checkOwnershipDoc, ownershipDocProblemMessage } from './ownership-doc-core'
 import { identityState, type IdentityState } from './signup-identity-core'
 import { profileCompletion, type ProfileCompletion } from './profile-completion-core'
+import {
+  DEFAULT_CHECK_IN_TIME,
+  DEFAULT_CHECK_OUT_TIME,
+  normalizeCheckTime,
+  resolveCreateCheckTime,
+  checkTimeMessage,
+} from './check-times-core'
 import {
   checkMonthlyPrices,
   checkWeekendPrice,
@@ -196,6 +203,10 @@ export interface Listing {
    *  Free text still shows to guests as typed while it awaits moderation. */
   resort?: string | null
   cancellation_policy: string
+  /** Host-set arrival / departure times, 24-hour "HH:MM" (defaults 14:00 / 12:00).
+   *  Not money, so identical in both projections. See check-times-core.ts. */
+  check_in_time: string
+  check_out_time: string
   approval_status: string
   /** The operator's reason for rejecting this listing, or null when they gave none
    *  (the note is optional) — see listing-review-note-core.ts. HOST PROJECTION ONLY:
@@ -303,6 +314,10 @@ export interface Booking {
   host_notes: string | null
   amenities: string[]
   cancellation_policy: string
+  /** The listing's CURRENT check-in / check-out times ("HH:MM"). Live, not
+   *  snapshotted: a host who moves check-in should reach guests already booked. */
+  check_in_time: string
+  check_out_time: string
   cancelled_at: string | null
   refund_percent: number | null
   /** The money owed back on cancellation, from `refund_amount`. `null` until cancelled. */
@@ -419,6 +434,8 @@ const LISTING_COMMON_COLS = `
   l.bedrooms, l.beds, l.bathrooms, l.max_guests, l.property_type, l.region,
   l.resort_id, COALESCE((SELECT name FROM resorts WHERE id = l.resort_id), l.resort_name) AS resort,
   COALESCE(l.cancellation_policy, 'moderate') AS cancellation_policy,
+  COALESCE(l.check_in_time, '14:00') AS check_in_time,
+  COALESCE(l.check_out_time, '12:00') AS check_out_time,
   COALESCE(l.approval_status, 'approved') AS approval_status,
   COALESCE(l.weekly_discount, 0) AS weekly_discount,
   COALESCE(l.monthly_discount, 0) AS monthly_discount,
@@ -1147,6 +1164,8 @@ const BOOKING_COLS = `
   (SELECT pp.reject_reason FROM payment_proofs pp WHERE pp.booking_id = b.id ORDER BY pp.submitted_at DESC LIMIT 1) AS payment_reject_reason,
   b.host_notes,
   COALESCE(l.cancellation_policy, 'moderate') AS cancellation_policy,
+  COALESCE(l.check_in_time, '14:00') AS check_in_time,
+  COALESCE(l.check_out_time, '12:00') AS check_out_time,
   to_char(b.cancelled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS cancelled_at,
   b.cancelled_by, b.cancelled_by_role, b.cancellation_policy AS booked_cancellation_policy,
   b.commission_rate,
@@ -1313,32 +1332,14 @@ export async function createBooking(input: CreateBookingInput): Promise<Booking>
   if (!rows[0]) throw new Error('Could not create booking (listing not found)')
   const booking = rows[0] as Booking
   // Notify the host that a guest requested their listing — in-app + push + email.
-  await createNotification(booking.host_id, {
-    type: 'booking_request',
-    title: 'New booking request',
-    body: `${booking.guests} guest(s) requested ${booking.title}`,
-    link: '/host',
-  })
+  // The headcount ("1 guest" / "N guests") leads every channel.
   if (booking.host_id) {
-    await sendPush(booking.host_id, {
-      title: 'New booking request',
-      body: `${booking.guests} guest(s) requested ${booking.title}`,
-      link: '/host',
-    })
-    const hostEmail = await userEmail(booking.host_id)
-    if (hostEmail) {
-      await sendNotificationEmail(
-        hostEmail,
-        'New booking request — Quick In',
-        'You have a new booking request',
-        [
-          `${booking.guests} guest(s) requested <strong>${booking.title}</strong>.`,
-          `Dates: ${booking.check_in} → ${booking.check_out}.`,
-          'Open your host dashboard to confirm or decline.',
-        ],
-        { label: 'Open host dashboard', url: `${WEB_URL}/host` }
-      )
-    }
+    await deliverHostNotice(booking.host_id, bookingRequestNotice({
+      guests: booking.guests,
+      listingTitle: booking.title,
+      checkIn: booking.check_in,
+      checkOut: booking.check_out,
+    }))
   }
   return booking
 }
@@ -1760,8 +1761,9 @@ export const PROPERTY_TYPES = [
   'Guest suite', 'Guest House',
 ] as const
 
-/** Max photos on a listing — the cap createListing already enforces. */
-export const MAX_LISTING_PHOTOS = 10
+/** Max photos on a listing (15) — defined in listing-image-core.ts so it is unit-tested. */
+export { MAX_LISTING_PHOTOS } from './listing-image-core'
+import { MAX_LISTING_PHOTOS, fitsPhotoCap } from './listing-image-core'
 
 /** Max chars for an inline image (data: URL) — same budget as the ownership doc. */
 const MAX_IMAGE_CHARS = 3_500_000
@@ -1776,6 +1778,8 @@ export const EDITABLE_LISTING_FIELDS = [
   // Commercial — what the host tunes day to day.
   'price_per_night', 'weekend_price', 'weekend_days', 'monthly_prices',
   'weekly_discount', 'monthly_discount', 'cancellation_policy',
+  // House rules.
+  'check_in_time', 'check_out_time',
 ] as const
 export type ListingEditField = (typeof EDITABLE_LISTING_FIELDS)[number]
 
@@ -2004,6 +2008,9 @@ export interface ListingPatch {
   weekly_discount?: unknown
   monthly_discount?: unknown
   cancellation_policy?: unknown
+  /** "HH:MM". Omitted = leave unchanged; anything sent must be a valid time. */
+  check_in_time?: unknown
+  check_out_time?: unknown
 }
 
 /**
@@ -2218,6 +2225,12 @@ export async function updateListingDetails(
   if (patch.weekly_discount !== undefined) put('weekly_discount', clampDiscount(patch.weekly_discount))
   if (patch.monthly_discount !== undefined) put('monthly_discount', clampDiscount(patch.monthly_discount))
   if (patch.cancellation_policy !== undefined) put('cancellation_policy', normalizePolicy(String(patch.cancellation_policy)))
+  for (const field of ['check_in_time', 'check_out_time'] as const) {
+    if (patch[field] === undefined) continue
+    const t = normalizeCheckTime(patch[field])
+    if (!t.ok) throw new ListingInputError(checkTimeMessage(field))
+    put(field, t.value)
+  }
 
   // --- Photos (listing_images rows, replaced wholesale when supplied) ---
   // null = not sent (leave photos alone); [] = sent empty (clear them).
@@ -2325,7 +2338,7 @@ export async function addListingImages(
   // Whether the host and the admins hear about this. Decided from the row as it
   // stands before the re-queue overwrites the answer — a listing already sitting
   // in the queue has nothing to announce, and the phones append a new listing's
-  // photos a batch at a time, so without this a 10-photo create sent three
+  // photos a batch at a time, so without this a 15-photo create sent several
   // "back under review" pushes about a listing that had never been live.
   let announce = false
   try {
@@ -2341,7 +2354,7 @@ export async function addListingImages(
       [listingId]
     )
     const { count, max_order } = rows[0] as { count: number; max_order: number }
-    if (count + photos.length > MAX_LISTING_PHOTOS) {
+    if (!fitsPhotoCap(count, photos.length)) {
       throw new ListingInputError(`A listing can have at most ${MAX_LISTING_PHOTOS} photos`)
     }
     for (let i = 0; i < photos.length; i++) {
@@ -2859,6 +2872,9 @@ export interface CreateListingInput {
    *  is the one place that decides what that silence means. */
   weekendDays?: unknown
   monthlyPrices?: unknown
+  /** "HH:MM"; absent → 14:00 / 12:00. See check-times-core.ts. */
+  checkInTime?: unknown
+  checkOutTime?: unknown
 }
 
 /** Clamp a percent discount to 0..90 (integers). */
@@ -2970,13 +2986,17 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
   // and a dropped month is indistinguishable from one that was never set.
   const monthsCheck = checkMonthlyPrices(input.monthlyPrices)
   if (!monthsCheck.ok) throw new ListingInputError(monthPriceMessage(monthsCheck.problem, monthsCheck.month))
+  const checkInTime = resolveCreateCheckTime(input.checkInTime, DEFAULT_CHECK_IN_TIME)
+  if (checkInTime === null) throw new ListingInputError(checkTimeMessage('check_in_time'))
+  const checkOutTime = resolveCreateCheckTime(input.checkOutTime, DEFAULT_CHECK_OUT_TIME)
+  if (checkOutTime === null) throw new ListingInputError(checkTimeMessage('check_out_time'))
   const { rows } = await pool.query(
     `INSERT INTO listings
        (host_id, title, description, location, country, price_per_night, currency,
         bedrooms, beds, bathrooms, max_guests, property_type, region, lat, lng, listing_code, is_published, amenities,
         cancellation_policy, approval_status, ownership_doc, weekly_discount, monthly_discount, weekend_price, monthly_prices,
-        resort_id, resort_name, weekend_days)
-     VALUES ($1,$2,$3,$4,$5,$6,'EGP',$7,$8,$9,$10,$11,$12,$13,$14,$15,false,$16,$17,'pending',$18,$19,$20,$21,$22::jsonb,$23,$24,$25)
+        resort_id, resort_name, weekend_days, check_in_time, check_out_time)
+     VALUES ($1,$2,$3,$4,$5,$6,'EGP',$7,$8,$9,$10,$11,$12,$13,$14,$15,false,$16,$17,'pending',$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27)
      RETURNING id`,
     [
       hostUserId, title, input.description ?? null, input.location ?? null, input.country ?? null,
@@ -2987,6 +3007,7 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
       clampDiscount(input.weeklyDiscount), clampDiscount(input.monthlyDiscount),
       weekendRate, JSON.stringify(monthsCheck.value),
       resort.resort_id, resort.resort_name, weekendSchedule.days,
+      checkInTime, checkOutTime,
     ]
   )
   const id = rows[0].id as string

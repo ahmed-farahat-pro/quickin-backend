@@ -23,8 +23,8 @@ npm run dev        # API at http://localhost:4000
 | POST | `/api/local/admin/areas` | /ops (module `resorts`): `{ action: 'hide' \| 'show' \| 'unalias', area }` or `{ action: 'merge', area, into }` → `{ ok, moved?, into? }`. 400 `{ error, code }` for bad input; `code: 'notMigrated'` before `migrate-areas.mjs`. Audited as `area_<action>`. |
 | GET  | `/api/local/listings` | All published listings. Filters: `?region=` (name or slug) `&area=` (sub-area slug — narrows within the region; unknown slug → `[]`; **`other`** = listings with no catalog resort, i.e. what hosts typed themselves) `&location=&guests=&checkIn=YYYY-MM-DD&checkOut=YYYY-MM-DD`. `?minPrice=&maxPrice=` and the price sorts use **`from_price`**, the lowest night shown on the card (see "A card shows the lowest night"). `?sort=` is `recommended` (default) \| `price_asc` \| `price_desc` \| `newest`; **`recommended` ranks by rating + completed bookings** — see Search ranking below |
 | GET  | `/api/local/listings/[id]` | One listing by UUID (404 if missing). **404 also when the listing is unpublished** — a listing a host or an operator has taken down stops resolving from a deep link too, not only from search. Its own host still gets it (that is what the dashboard's *View* opens); `?asHost=1` additionally switches to the raw-price projection, and is honoured only for the actual host |
-| POST | `/api/local/listings` | Create a listing (approved + identity-verified host). The response is the listing plus **`pin_warning`** — `null`, or `{code, scope, message}` when the map pin falls outside the `country` / `region` the host chose. It is a **warning**: the listing is created either way. A lat/lng outside ±90/±180 is a different matter and answers **400** |
-| PATCH | `/api/local/listings/[id]` | The host edits their listing. Carries the same **`pin_warning`** field, for the same reason — a pin can be dragged into the wrong country from the editor too |
+| POST | `/api/local/listings` | Create a listing (approved + identity-verified host). Optional `check_in_time` / `check_out_time` (`"HH:MM"`, 24-hour, 00:00–23:59) — absent means **14:00 / 12:00**, malformed answers **400**. Every listing read (guest and host projection) returns both, and every booking read returns the listing's current `check_in_time` / `check_out_time` (pure logic: `check-times-core.ts`). The response is the listing plus **`pin_warning`** — `null`, or `{code, scope, message}` when the map pin falls outside the `country` / `region` the host chose. It is a **warning**: the listing is created either way. A lat/lng outside ±90/±180 is a different matter and answers **400** |
+| PATCH | `/api/local/listings/[id]` | The host edits their listing. Carries the same **`pin_warning`** field, for the same reason — a pin can be dragged into the wrong country from the editor too. Accepts `check_in_time` / `check_out_time` (`"HH:MM"`, 00:00–23:59; omitted = unchanged, invalid = **400**). Like every listing edit they re-queue the listing for review |
 | GET  | `/api/local/listings/[id]/calendar` | The listing's day-by-day calendar, `?start=&end=` (**inclusive** of both ends, ≤400 days; defaults to today → +92d). `{ listing_id, currency, commission_rate, base_price, start, end, days[] }` where each day is `{ date, price, source, status }`. `source` is which rung priced the night — `custom` \| `weekend` \| `monthly` \| `base`; `status` is `available` \| `blocked` \| `booked`. **Public, but money-aware:** the listing's host gets their RAW rates plus a `guest_price` companion and the block `note`; everyone else gets only the commission-inclusive figure |
 | PUT  | `/api/local/listings/[id]/calendar` | The host prices or opens/closes a set of days: `{ dates: ["YYYY-MM-DD" \| {start,end}], price?, blocked?, note? }` → `{ updated, skipped, calendar }`. `price: <n>` pins that nightly rate, `price: null` **resets** those days to the listing's normal pricing (deletes the rows), and omitting `price` leaves prices alone; `blocked: true/false` closes or opens them. Days held by a reservation come back in **`skipped`** rather than failing the request. 401 unsigned, 403 not the host, 400 on a bad date or price |
 | GET  | `/api/local/profile` | The signed-in user's own profile → `{ id, email, full_name, role, age, id_document, phone, bio, avatar_url, country, … }`. **The user's own `phone` is only ever returned here.** `phone_required` is `true` for hosts — the field must not be shown as optional to them. The one place a *host's* number reaches anyone else is `host_phone` on a paid booking (see *The host's number waits for the money too*) |
@@ -57,11 +57,11 @@ npm run dev        # API at http://localhost:4000
 | —    | *(all auth routes above)* | A **blocked or removed** account is refused with **403 `{ error, accountStatus }`** — deliberately **without** `needsVerification`, so the apps show the message instead of routing to the OTP screen. See Account status below |
 | DELETE | `/api/local/admin/users/:id` | **410 Gone** — hard delete is retired. Block or remove the account in `/ops` → Users |
 | GET  | `/api/local/admin/users/:id` | **/ops → Users → profile** (module `users`). Now also carries `identity` (same shape as the route below), and `user.phone` is **masked** to its last three characters. See *Guest identity in /ops* |
-| GET  | `/api/local/admin/users/:id/identity` | The guest's identity panel, **masked** (`users`): `{ phone_masked, id_number_masked, id_number_source: 'verification'\|'profile', doc_type, doc_type_label, verification_status, verification_notes, verification_source, verification_submitted_at, files: [{ kind, id, n?, group, label, status, context, submitted_at }] }`. `files` are references — open each through `/api/local/admin/documents/:kind/:id` |
+| GET  | `/api/local/admin/users/:id/identity` | The guest's identity panel, **masked** (`users`): `{ phone_masked, phone_country, id_number_masked, id_number_source: 'verification'\|'profile', doc_type, doc_type_label, verification_status, verification_notes, verification_source, verification_submitted_at, files: [{ kind, id, n?, group, label, status, context, submitted_at }] }`. `files` are references — open each through `/api/local/admin/documents/:kind/:id`. `phone_country` — see *A phone shows its country* |
 | POST | `/api/local/admin/users/:id/identity` | **Reveal** (`users`) → `{ phone, id_number, id_number_source, doc_type }` unmasked. Writes an `identity_revealed` audit row FIRST and fails closed — no row, no values |
 | GET  | `/api/local/admin/documents/:kind/:id` | One document's bytes, audited as `document_viewed`. Needs `documents` **and** the kind's owning module: `id_front`/`id_back`/`id_selfie` → `verifications`, `id_change_front`/`id_change_back` → `id_changes`, `ownership` → `listings`, **`payment_proof` → `payments`** (id = the `payment_proofs` row), **`dispute_photo` → `disputes`** (id = the dispute, `?n=` the 0-based photo index; 400 without it) |
 | GET  | `/api/local/admin/listings/:id/photos` | **/ops listing photo viewer** (`listings`): `{ listing_id, title, photos: [{ id, url, kind: 'hosted'\|'inline', position }] }` — every photo in the host's order, for ANY listing state (pending, rejected, hidden), which the public detail route 404s. Unusable urls and duplicates are dropped. 404 unknown id. The `/ops` list itself carries only the cover `image` plus **`image_count`**. Pure logic: `admin-listing-photos-core.ts` |
-| GET  | `/api/local/admin/bookings` | **/ops → Bookings** (`bookings`). Each row now also has `guest_id`, `guest_phone` (**masked**) and `guest_verification_status` |
+| GET  | `/api/local/admin/bookings` | **/ops → Bookings** (`bookings`). Each row now also has `guest_id`, `guest_phone` (**masked**), `guest_phone_country` and `guest_verification_status` |
 | GET  | `/api/auth/logout` | Clear the auth cookie, then **302 to the relative `/explore`** (relative on purpose — the browser reaches this through the web app’s `/api/*` rewrite, so an absolute redirect built from `req.url` would point at this backend, which serves no pages) |
 | GET  | `/api/local/payment-config` | Every destination shown at checkout (auth required): `{instapay_handle, instructions, instapay_link, instapay_qr_image, qr_payload, instapay_enabled, bank:{…}, flash:{enabled, configured}, available_methods}` |
 | POST | `/api/local/bookings/[id]/flash-checkout` | Guest starts (or resumes) a **Flash** card/wallet checkout → `{status, paid, payment_link, expires_at, amount_cents, order_id}`. Open `payment_link` in a browser. Re-POSTing while the link is still good returns the **same** link, never a second order. `409 {code:'flash_unavailable'}` when Flash is off/unconfigured, `409 {code:'not_payable'}` when the booking can't be paid, `400 {code:'below_minimum'}` under 5 EGP, `502 {code:'flash_error'}` when Flash refuses. See *Flash — the automatic way to pay* |
@@ -79,7 +79,7 @@ npm run dev        # API at http://localhost:4000
 | ANY  | `/api/local/services`, `/api/local/services/[id]`, `/api/local/service-requests`, `/api/local/service-requests/[id]`, `/api/local/host/services`, `/api/local/host/services/[id]/visibility`, `/api/local/host/service-requests` | **410 Gone** — Services were removed 2026-10-20. See *Services were removed* below |
 | GET  | `/api/local/wishlist` | `{listings, listingIds, services: [], serviceIds: []}` — listings only; the two service keys are always empty, kept for old app builds |
 | POST | `/api/local/wishlist` | `{item_type?, item_id, action?: add\|remove\|toggle}` → `{saved}`. `item_type: 'service'` → **410** (`DELETE` the same) |
-| GET  | `/api/local/host/bookings` | The host's reservation inbox — every booking across their listings, **a bare JSON array**, newest first. Not `{bookings}`: iOS decodes `[HostBooking]`, Android `JSONArray(text)`, and the web reads the array through `hostBookingsFrom()`. Carries three host-only columns the shared booking projection withholds — **`host_payout`** (the raw amount owed, before commission), **`guest_name`** (null when the guest account is gone), and **`guest_phone`** — the guest's number, **`null` until the booking is `confirmed`/`completed`** (never on a pending, rejected or cancelled one; payment is not required — see `GUEST_PHONE_VISIBLE_SQL` in `host-contact-core.ts`). 401 unsigned |
+| GET  | `/api/local/host/bookings` | The host's reservation inbox — every booking across their listings, **a bare JSON array**, newest first. Not `{bookings}`: iOS decodes `[HostBooking]`, Android `JSONArray(text)`, and the web reads the array through `hostBookingsFrom()`. Carries three host-only columns the shared booking projection withholds — **`host_payout`** (the raw amount owed, before commission), **`guest_name`** (null when the guest account is gone), and **`guest_phone`** — the guest's number, **`null` until the booking is `confirmed`/`completed`** (never on a pending, rejected or cancelled one; payment is not required — see `GUEST_PHONE_VISIBLE_SQL` in `host-contact-core.ts`). Every row also carries **`guests`** (the headcount, ≥ 1) — all three host clients show it as "1 guest" / "N guests" on the inbox card and the request detail, and the host's new-request notification (feed, push, email — `bookingRequestNotice` in `host-event-notices-core.ts`) leads with it. 401 unsigned |
 | GET  | `/api/local/host/listing-gate` | May this host add a listing — `{allowed, code, message, reason}`. Same `code` the create route returns on 403, so the apps can refuse up front. `reason` only on a rejection |
 | GET  | `/api/local/host/commission` | The platform commission — `{rate, percent}` — so the add/edit-listing screens can show a host what guests will pay. Auth required (a guest holding the rate could divide out the host's raw price) |
 | GET  | `/api/local/host/payout-method` | Where QuickIn sends this host's earnings — `{payout_method, payout_ready, is_host}`. `payout_method` is `null` until they add one. Host-only; a guest gets `403 {code:'not_host'}` |
@@ -1144,7 +1144,8 @@ Photos are now uploaded to Vercel Blob and the row stores the returned https URL
 ~100 bytes per photo, served from the CDN as an immutable cached object.
 
 - **`listing-image-core.ts`** — pure logic: parse a data URL, size it, name its
-  blob key. Unit-tested (`test/unit/listing-image-core.test.mjs`).
+  blob key, and the per-listing photo cap `MAX_LISTING_PHOTOS` (15) with `fitsPhotoCap`.
+  Unit-tested (`test/unit/listing-image-core.test.mjs`).
 - **`blob-store.ts`** — the upload itself. `storeListingPhotos(listingId, srcs)`
   is called by `createListing`, `updateListing` and `addListingImages`, always
   **before** the transaction opens — an upload is network I/O and must not run
@@ -1210,7 +1211,8 @@ other way to make ten photos fit, and it would degrade every listing on the site
 serve a limit that has nothing to do with photos.
 
 **Nothing changed server-side about what is accepted** — `MAX_LISTING_PHOTOS` is
-still 10 per listing and `MAX_IMAGE_CHARS` still 3.5M per photo, counted across the
+15 per listing (raised from 10 on 2026-12-07; defined in `listing-image-core.ts` and
+unit-tested there, re-exported by `db.ts`) and `MAX_IMAGE_CHARS` still 3.5M per photo, counted across the
 create and the appends alike.
 
 ### …so a create must not announce itself three times
@@ -1872,6 +1874,29 @@ host application already requires one, approving it copies it onto the profile w
 the profile has none, and `PATCH /api/local/profile` refuses to clear a host's phone
 (`code:'phone_required'`). `GET /api/local/profile` returns `phone_required` so the
 clients label the field required instead of optional. No migration.
+
+## A phone shows its country
+
+Every number a client SHOWS — `guest_phone` to a host, `host_phone` to a guest, the
+profile, the host application, /ops — is printed with its country as flag + name
+("🇪🇬 Egypt · 01012345678"), read from the dialing code. The clients derive it
+themselves; the API sends nothing extra for an unmasked number.
+
+The exception is /ops, which masks a guest's phone to its last digits and so loses
+the code. There the API adds the ISO country beside the mask:
+`identity.phone_country` (`GET /api/local/admin/users/:id[/identity]`) and
+`guest_phone_country` on `GET /api/local/admin/bookings`. A country is not the
+number, so this is not a leak.
+
+The rule is `countryForPhone()` in `src/lib/local/phone-country-core.ts` —
+**byte-identical to the web's copy** (`scripts/check-phone-country-core-parity.mjs`,
+part of `npm run check`), pinned by `test/unit/phone-country-core.test.mjs`:
+`+…`/`00…` → longest dialing code (a shared code reads as its primary country:
+`+1` → US unless the area code is a Caribbean member, `+44` → UK); a stored `0…`
+→ Egypt, because `normalizePhone` keeps only Egyptian numbers in local form;
+anything else, or a masked value, → `null` and the number is shown alone. iOS
+(`PhoneCountryRules.swift` → `countryForPhone`) and Android (`PhoneCountryRules.kt`)
+carry the same rule over their own copy of the table. No migration.
 
 ## The stay pass waits for the money, not for the host
 
@@ -2653,6 +2678,7 @@ the list of record. Recent additions:
 | `dedupe-user-emails.mjs` | **Data repair, not a schema change — and the only script here that is destructive, so it reports by default and writes nothing without `--apply`.** Merges `users` rows that share an email (legal since `migrate-split-accounts.mjs` keyed uniqueness on `(lower(email), role)`), re-pointing every referencing row onto one keeper — referencing tables are read from the catalog, not hardcoded, so a table added later is not orphaned. The keeper is the row with the most linked data, then verified/active/has-a-password, then oldest. It **warns** when a discarded row holds a different password: login currently accepts either, so after the merge only the keeper's works. `--restore-unique` then re-creates `UNIQUE (lower(email))` and drops `users_email_role_uidx` — refused while any duplicate remains. Run the report against Neon before deciding anything |
 | `cleanup-implausible-ages.mjs` | **Data repair, not a schema change**, and like `dedupe-user-emails.mjs` it reports by default and writes nothing without `--apply`. Clears `users.age` values outside 13–120 — the phone numbers `PATCH /api/local/profile` used to store as ages before it checked the range (see *An age is a number, not a channel*). Sets them to NULL rather than to a guess: the age is optional, so none is honest and an invented one is not. Run it **after** the deploy — before, and the route would let a new one straight back in |
 | `migrate-host-visibility.mjs` | `listings.unpublished_by_host` and `services.unpublished_by_host` — the fourth and last reason a row can be unpublished, and the only one the host controls. Its own column rather than a reuse of `unpublished_by_admin`/`unpublished_by_verification`, for the same reason those two are separate: each party may only release its own grip. **Nothing is backfilled** — every existing unpublished row reads "the host did not hide this", which is true, since until now they could not. Also **reports** the current visibility breakdown, including how many listings are down with no flag at all (manual `/ops` takedowns). Additive, but apply it **before** the deploy: the host projection selects the column, so a database without it fails every host read |
+| `migrate-check-times.mjs` | `listings.check_in_time` (`text NOT NULL DEFAULT '14:00'`) and `listings.check_out_time` (`text NOT NULL DEFAULT '12:00'`), 24-hour `"HH:MM"`. The DEFAULT backfills every existing listing. **Apply BEFORE the deploy** — every listing and booking read selects both columns, so a database without them fails search, listing detail and bookings |
 | `migrate-ranking-indexes.mjs` | Two indexes for the search ranking — `reviews(listing_id) INCLUDE (rating, created_at)` and `bookings(listing_id, status, check_out)`. **Pure performance, no schema change:** the ranking is correct without it, so the usual order does not apply and it can be run before or after the deploy |
 
 Apply a migration to Neon **before** deploying code that reads the new columns. The
