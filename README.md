@@ -18,7 +18,9 @@ npm run dev        # API at http://localhost:4000
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET  | `/api/local/destinations` | The explore **region rail**: all 12 regions in rail order, each `{ name, slug, name_ar, icon, count, sub_areas: [{ id, slug, name, name_ar, km_marker, location_note, count }] }`. A sub-area is a `resorts` row (active, or still holding published listings), ordered by `sort_order` → km marker → name. Empty `sub_areas` = hide the chip row. When a region has chips AND published listings with no catalog resort, a synthetic **Other** chip comes last (`slug: 'other'`, `id: 'other-<region slug>'`, `name_ar: 'أخرى'`) — see *Typed resorts go to Other* below. Public, `s-maxage=60`. Before `migrate-destinations.mjs` runs it degrades to names only. Pure logic: `destinations-core.ts` |
+| GET  | `/api/local/destinations` | The explore **region rail**: all 12 regions in rail order, each `{ name, slug, name_ar, icon, count, sub_areas: [{ id, slug, name, name_ar, km_marker, location_note, count }] }`. A sub-area is a `resorts` row (active, or still holding published listings), ordered by `sort_order` → km marker → name. Empty `sub_areas` = hide the chip row. When a region has chips AND published listings with no catalog resort, a synthetic **Other** chip comes last (`slug: 'other'`, `id: 'other-<region slug>'`, `name_ar: 'أخرى'`) — see *Typed resorts go to Other* below. Public, `s-maxage=60`. Before `migrate-destinations.mjs` runs it degrades to names only. **Since 2026-12-07** the 12 may be followed by host-typed areas (`custom: true`, `icon: 'map-pin'`, `slug` = `areaKey`, `name_ar` = the typed name, no `sub_areas`) and finally one catch-all `{ name: 'Other', slug: 'other', icon: 'compass', custom: true }` for areas /ops hid; see *An area can be typed* below. Pure logic: `destinations-core.ts`, `area-core.ts` |
+| GET  | `/api/local/admin/areas` | /ops (module `resorts`): every typed area on any listing `{ key, name, spellings, published, total, status }`, the merge aliases, the 12 `regions`, and `migrated` (false before `migrate-areas.mjs`). |
+| POST | `/api/local/admin/areas` | /ops (module `resorts`): `{ action: 'hide' \| 'show' \| 'unalias', area }` or `{ action: 'merge', area, into }` → `{ ok, moved?, into? }`. 400 `{ error, code }` for bad input; `code: 'notMigrated'` before `migrate-areas.mjs`. Audited as `area_<action>`. |
 | GET  | `/api/local/listings` | All published listings. Filters: `?region=` (name or slug) `&area=` (sub-area slug — narrows within the region; unknown slug → `[]`; **`other`** = listings with no catalog resort, i.e. what hosts typed themselves) `&location=&guests=&checkIn=YYYY-MM-DD&checkOut=YYYY-MM-DD`. `?minPrice=&maxPrice=` and the price sorts use **`from_price`**, the lowest night shown on the card (see "A card shows the lowest night"). `?sort=` is `recommended` (default) \| `price_asc` \| `price_desc` \| `newest`; **`recommended` ranks by rating + completed bookings** — see Search ranking below |
 | GET  | `/api/local/listings/[id]` | One listing by UUID (404 if missing). **404 also when the listing is unpublished** — a listing a host or an operator has taken down stops resolving from a deep link too, not only from search. Its own host still gets it (that is what the dashboard's *View* opens); `?asHost=1` additionally switches to the raw-price projection, and is honoured only for the actual host |
 | POST | `/api/local/listings` | Create a listing (approved + identity-verified host). The response is the listing plus **`pin_warning`** — `null`, or `{code, scope, message}` when the map pin falls outside the `country` / `region` the host chose. It is a **warning**: the listing is created either way. A lat/lng outside ±90/±180 is a different matter and answers **400** |
@@ -583,6 +585,40 @@ as free text rather than dropped. It has no match key, so it can't auto-link to 
 catalog row and can't queue (`resort_submissions` is keyed on the slug), but it is
 stored, returned to the apps as typed, and visible to an admin in the /ops
 unassigned-names sweep.
+
+### An area can be typed, too (2026-12-07)
+
+The Add Listing **area** used to be a closed list: the 12 regions in
+`REGION_VALUES`. A host in Siwa or Fayoum had no answer to give. The area picker on
+all three host forms now ends with **Other**, which opens a text box. The typed name
+goes in the same `listings.region` column, so search, the feed filter and the
+listing page need no new field.
+
+- **Write** (`assertRegion` in `db.ts` → `resolveListingArea` in `areas.ts` →
+  `resolveAreaInput` in `area-core.ts`): any spelling of a curated region maps to it
+  (`'north coast'` → North Coast). A name /ops merged away follows its alias. A name
+  matching an area already stored (`areaKey`: case, space, accent and punctuation
+  folded, Arabic letters kept and its alef/ta-marbuta/ya variants folded) reuses that
+  spelling. Anything else is stored cleaned. Junk is refused like a resort name
+  (`required` / `letters` / `tooShort`), plus `reserved` for "Other" itself.
+  `resolveResortSelection` now keeps the region it is handed instead of nulling a
+  non-curated one. With a typed area the resort is free text only, because the
+  catalog has none there.
+- **Rail**: a typed area appears after the 12 as soon as one listing in it is
+  published. Most listings first.
+- **/ops** (Resorts page, `GET/POST /api/local/admin/areas`): **Hide** takes an area
+  off the rail. Its listings stay live under one catch-all **Other** entry
+  (`?region=other`). **Merge into** moves every listing of an area to a curated region
+  or another typed area and records the key as an alias, so the next host who types
+  it is corrected on save.
+- **Feed**: `?region=` is a curated name/slug (exact match), `other` (every
+  spelling of a hidden area), or a typed area (all its stored spellings).
+- The pin check (`listing-geo-policy.ts`) stays silent for typed areas: there is
+  no box to judge against.
+
+`area-core.ts` is byte-identical to the web copy (`scripts/check-area-core-parity.mjs`).
+Tests: `test/unit/area-core.test.mjs`. Hide/merge need `migrate-areas.mjs`. Until it
+runs, typed areas still save and show, and only those two buttons answer 400.
 
 ### Typed resorts go to "Other" (2026-10-29)
 
@@ -2594,6 +2630,7 @@ the list of record. Recent additions:
 | `migrate-staff-rbac.mjs` | `staff_accounts`, `staff_permissions`, `staff_sessions`, `staff_password_resets`, `staff_audit_log` — the `/ops` role system |
 | `migrate-web-tables.mjs` | Tables and columns the web app reads that never had a script (`host_applications`, `id_verifications`, `otp_codes`, `saved_listings`, `conversations`, `chat_messages`, `users.is_host`/`host_type`, …) |
 | `migrate-resorts.mjs` | `resorts`, `resort_aliases`, `resort_submissions`, `listings.resort_id`/`resort_name` — the curated compound catalog that replaces free-text location as the geographic filter |
+| `migrate-areas.mjs` | `area_overrides (key PK, status 'hidden'\|'merged', merge_into, updated_by, updated_at)`: the /ops Hide / Merge decisions on host-typed areas (2026-12-07). Typed areas themselves need no schema; everything degrades without this table except those two actions |
 | `migrate-destinations.mjs` | `resorts.name_ar` / `km_marker` / `location_note` / `sort_order`, plus the business owner's ~120 sub-areas across North Coast, Ain Sokhna, Ras Sudr, Cairo, New Cairo and Giza (2026-10-22). Same name in two regions → region-suffixed slug (`lasirena-ain-sokhna`). Unused starter resorts not in the list are deactivated. Run after `migrate-resorts.mjs` |
 | `migrate-analytics.mjs` | `bookings.cancelled_by`/`cancelled_by_role`/`cancellation_policy`/`commission_rate`/`refunded_at`, the `platform_commission_rate` setting, and the analytics indexes |
 | `migrate-instapay.mjs` | `app_settings`, `payment_proofs`, and the four seeded `instapay_*` setting rows |

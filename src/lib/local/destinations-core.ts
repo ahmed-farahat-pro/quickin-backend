@@ -74,6 +74,8 @@ export interface DestinationRegion {
   icon: string
   count: number
   sub_areas: DestinationSubArea[]
+  /** True for a host-typed area or the catch-all "Other" (see area-core.ts). */
+  custom?: boolean
 }
 
 /** Postgres NUMERIC arrives as a string; anything unparseable is "no marker". */

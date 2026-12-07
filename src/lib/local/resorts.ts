@@ -68,7 +68,10 @@ export async function resolveResortSelection(input: {
   /** The host, recorded on a submission so an admin can see who asked. */
   userId?: string | null
 }): Promise<ResortSelection> {
-  const fallbackRegion = input.region && isRegion(input.region) ? input.region : null
+  // The caller has already resolved the area (db.ts assertRegion), and since
+  // 2026-12-07 it may be a typed area outside the curated 12. It must survive
+  // here: dropping a non-curated value used to null the listing's area.
+  const fallbackRegion = typeof input.region === 'string' && input.region.trim() ? input.region.trim() : null
 
   // 1. Picked from the dropdown.
   if (input.resortId) {

@@ -26,6 +26,8 @@ import { cairoToday, fromPriceRawSql, fromPriceWindow } from './from-price-core'
 import { resolveResortSelection } from './resorts'
 import { normalizeResortName, validateResortName, REGION_VALUES } from './resort-core'
 import { buildDestinationTree, findRegion, isOtherArea, type DestinationRegion, type SubAreaRow } from './destinations-core'
+import { resolveListingArea, AreaInputError, getTypedAreaSummary, hiddenAreaSpellings, spellingsOfArea } from './areas'
+import { isOtherRegion, OTHER_REGION_SLUG, OTHER_REGION_NAME, OTHER_REGION_NAME_AR, OTHER_REGION_ICON, TYPED_AREA_ICON } from './area-core'
 import {
   PUBLISH_RESPECTING_HOST_SQL,
   goesLiveOnReactivate,
@@ -496,9 +498,21 @@ export async function getListings(filters: SearchFilters = {}): Promise<Listing[
     )
   }
   // Exact region chip. A slug ('north-coast') is accepted as well as the name.
+  // Since 2026-12-07 it may also be a typed area (every stored spelling of it
+  // matches) or 'other', the catch-all for typed areas /ops has hidden.
   if (filters.region && filters.region.trim()) {
-    params.push(findRegion(filters.region)?.name ?? filters.region.trim())
-    where.push(`l.region ILIKE $${params.length}`)
+    const curated = findRegion(filters.region)
+    if (curated) {
+      params.push(curated.name)
+      where.push(`l.region = $${params.length}`)
+    } else if (isOtherRegion(filters.region)) {
+      params.push(await hiddenAreaSpellings())
+      where.push(`l.region = ANY($${params.length}::text[])`)
+    } else {
+      const spellings = await spellingsOfArea(filters.region)
+      params.push(spellings.length ? spellings : [filters.region.trim()])
+      where.push(`l.region = ANY($${params.length}::text[])`)
+    }
   }
   // Sub-area chip — a catalog resort, by slug. Index: idx_listings_resort.
   if (filters.area && filters.area.trim()) {
@@ -642,7 +656,20 @@ export async function getDestinations(): Promise<DestinationRegion[]> {
       sub('NULL::text AS name_ar, NULL::numeric AS km_marker, NULL::text AS location_note, 0 AS sort_order')
     )).rows
   }
-  return buildDestinationTree(regionCounts, rows, otherCounts)
+  const tree = buildDestinationTree(regionCounts, rows, otherCounts)
+  // Typed areas (2026-12-07): after the 12 curated regions, each typed area with a
+  // published listing gets its own rail entry, then ONE catch-all "Other" holds
+  // the ones /ops hid. No sub-area chips, because the catalog has no resorts there.
+  // `custom: true` tells clients it isn't one of the curated 12.
+  const typed = await getTypedAreaSummary()
+  for (const a of typed.visible) {
+    tree.push({ name: a.name, slug: a.key, name_ar: a.name, icon: TYPED_AREA_ICON, count: a.count, sub_areas: [], custom: true })
+  }
+  const hiddenCount = typed.hidden.reduce((n, a) => n + a.count, 0)
+  if (hiddenCount > 0) {
+    tree.push({ name: OTHER_REGION_NAME, slug: OTHER_REGION_SLUG, name_ar: OTHER_REGION_NAME_AR, icon: OTHER_REGION_ICON, count: hiddenCount, sub_areas: [], custom: true })
+  }
+  return tree
 }
 
 /**
@@ -1908,12 +1935,21 @@ function assertPropertyType(v: unknown): string {
   return match
 }
 
-/** Canonical region — one of REGIONS, the same chips search filters on. */
-function assertRegion(v: unknown): string {
-  const s = String(v ?? '').trim()
-  const match = REGIONS.find((r) => r.toLowerCase() === s.toLowerCase())
-  if (!match) throw new ListingInputError(`Choose an area: ${REGIONS.join(', ')}`)
-  return match
+/**
+ * The area to store: one of the curated REGIONS (any spelling), or, since
+ * 2026-12-07, a name the host typed under "Other" (see area-core.ts). A typed
+ * name is cleaned, folded onto an existing spelling of the same area, and
+ * redirected if /ops merged it away.
+ */
+async function assertRegion(v: unknown): Promise<string> {
+  try {
+    const area = await resolveListingArea(v)
+    if (!area) throw new ListingInputError('Choose an area')
+    return area
+  } catch (err) {
+    if (err instanceof AreaInputError) throw new ListingInputError(err.message)
+    throw err
+  }
 }
 
 /** An array of non-empty amenity names (trimmed, deduped). */
@@ -2095,7 +2131,7 @@ export async function updateListingDetails(
   // edit, so it cannot go through put(), which maps one field to one column. When a
   // resort is chosen its region wins, so the standalone region edit is skipped.
   const resortEdited = patch.resort_id !== undefined || patch.resort_name !== undefined
-  if (patch.region !== undefined && !resortEdited) put('region', assertRegion(patch.region))
+  if (patch.region !== undefined && !resortEdited) put('region', await assertRegion(patch.region))
   if (resortEdited) {
     // A listing that was created with a real compound name must not be editable
     // down to `!!!!!` afterwards — same rule the create door runs.
@@ -2103,7 +2139,7 @@ export async function updateListingDetails(
     const sel = await resolveResortSelection({
       resortId: patch.resort_id === undefined ? null : String(patch.resort_id ?? '') || null,
       resortName: patch.resort_name === undefined ? null : (patch.resort_name as string | null),
-      region: patch.region === undefined ? null : assertRegion(patch.region),
+      region: patch.region === undefined ? null : await assertRegion(patch.region),
       userId: hostUserId,
     })
     vals.push(sel.resort_id); sets.push(`resort_id = $${vals.length}::uuid`)
@@ -2892,10 +2928,16 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
   // The resort decides the region — that is the point of a resort belonging to one.
   // An unknown typed name is kept as free text AND queued for /ops.
   assertResortName(input.resortId, input.resortName)
+  // The area is resolved first (curated, or typed under "Other") so a typed one
+  // survives resolveResortSelection, which keeps whatever region it is handed.
+  const area =
+    input.region === undefined || input.region === null || String(input.region).trim() === ''
+      ? null
+      : await assertRegion(input.region)
   const resort = await resolveResortSelection({
     resortId: input.resortId,
     resortName: input.resortName,
-    region: input.region ?? null,
+    region: area,
     userId: hostUserId,
   })
   // The map pin. Create used to write whatever arrived straight into the column,
