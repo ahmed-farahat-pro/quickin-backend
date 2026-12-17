@@ -130,10 +130,84 @@ const AR_WORD: Array<[RegExp, string]> = [
   [/عشره|عشر/g, '10'],
 ]
 
+// English teens and tens, so "ten ten twelve thirty four fifty six" reads as
+// 10 10 12 34 56 — the compound form a reader turns straight back into digits.
+const EN_TEEN: Record<string, string> = {
+  eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15',
+  sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19',
+}
+const EN_TENS: Record<string, string> = {
+  twenty: '2', thirty: '3', forty: '4', fourty: '4', fifty: '5',
+  sixty: '6', seventy: '7', eighty: '8', ninety: '9',
+}
+const EN_NUMBER_WORDS = new Set([...Object.keys(EN_WORD), ...Object.keys(EN_TEEN), ...Object.keys(EN_TENS)])
+EN_NUMBER_WORDS.delete('o')
+
+/** Leet digits spelled back into letters, to recognise "z3r0", "f1v3", "0ne". */
+const DELEET: Record<string, string> = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't' }
+
+// Franco-Arabic (Arabizi) number words — "sefr wa7ed etnen…". Several carry a
+// digit inside the word (wa7ed, arba3a), so they are matched whole, first.
+const FRANCO_WORD: Array<[RegExp, string]> = [
+  [/\b(?:sefr|sifr|sfr)\b/g, '0'],
+  [/\b(?:wa7ed|wa7d|wahed|wahid|wa7da|wahda)\b/g, '1'],
+  [/\b(?:etnen|etneen|itnen|itneen|tnen|ethnen|ithnan)\b/g, '2'],
+  [/\b(?:talata|talatah|tlata|thalatha|tala2a)\b/g, '3'],
+  [/\b(?:arba3a|arba3ah|arba3|arb3a|arbaa)\b/g, '4'],
+  [/\b(?:khamsa|5amsa|khamasa|khamas|5ames)\b/g, '5'],
+  [/\b(?:setta|sitta|seta)\b/g, '6'],
+  [/\b(?:sab3a|saba3|sab3|sabaa)\b/g, '7'],
+  [/\b(?:tamanya|tamania|tmanya|8amanya|tamaneya|tamanyah)\b/g, '8'],
+  [/\b(?:tes3a|tis3a|tesaa|tes3|tis3)\b/g, '9'],
+  [/\b(?:3ashara|3ashra|3ashr|ashara)\b/g, '10'],
+]
+
+// Arabic teens and tens (formal and Egyptian), and the "units و tens" compound
+// ("اربعه وتلاتين" = 34). Applied before AR_WORD, whose unit words sit inside
+// them ("ستين" contains "ست", "عشرين" contains "عشر").
+const AR_TEEN: Array<[string, string]> = [
+  ['حداشر|احداشر|احدعشر|احدي عشر|احد عشر', '11'],
+  ['اتناشر|اطناشر|اثناعشر|اثني عشر|اثنا عشر', '12'],
+  ['تلتاشر|تلاتاشر|ثلاثه عشر|ثلاث عشره|تلطاشر', '13'],
+  ['اربعتاشر|اربعطاشر|اربعه عشر|اربع عشره', '14'],
+  ['خمستاشر|خمسطاشر|خمسه عشر|خمس عشره', '15'],
+  ['ستاشر|سطاشر|سته عشر|ست عشره', '16'],
+  ['سبعتاشر|سبعطاشر|سبعه عشر|سبع عشره', '17'],
+  ['تمنتاشر|تمنطاشر|تمانتاشر|ثمانيه عشر|ثماني عشره', '18'],
+  ['تسعتاشر|تسعطاشر|تسعه عشر|تسع عشره', '19'],
+]
+const AR_TENS: Array<[string, string]> = [
+  ['عشرين|عشرون', '2'],
+  ['ثلاثين|تلاتين|ثلاثون', '3'],
+  ['اربعين|اربعون', '4'],
+  ['خمسين|خمسون', '5'],
+  ['ستين|ستون', '6'],
+  ['سبعين|سبعون', '7'],
+  ['ثمانين|تمانين|ثمانون', '8'],
+  ['تسعين|تسعون', '9'],
+]
+const AR_UNIT: Array<[string, string]> = [
+  ['واحده|واحد', '1'],
+  ['اثنين|اتنين|اثنان|تنين', '2'],
+  ['ثلاثه|تلاته|ثلاث|تلات', '3'],
+  ['اربعه|اربع', '4'],
+  ['خمسه|خمس', '5'],
+  ['سته|ست', '6'],
+  ['سبعه|سبع', '7'],
+  ['ثمانيه|تمانيه|ثمان|تمن', '8'],
+  ['تسعه|تسع', '9'],
+]
+const lookup = (table: Array<[string, string]>, word: string): string =>
+  table.find(([src]) => new RegExp(`^(?:${src})$`).test(word))?.[1] ?? ''
+const alt = (table: Array<[string, string]>) => table.map(([src]) => src).join('|')
+const AR_COMPOUND_RE = new RegExp(`(${alt(AR_UNIT)})\\s*و\\s*(${alt(AR_TENS)})`, 'g')
+const AR_TEEN_RE = new RegExp(alt(AR_TEEN), 'g')
+const AR_TENS_RE = new RegExp(alt(AR_TENS), 'g')
+
 /** Words that signal "I am handing you my contact details" — they lower the bar
  *  on how phone-shaped a digit run has to be before it counts. */
 const CONTACT_HINT =
-  /(whats?\s*app|whatsapp|واتس|واتساب|telegram|تليجرام|تلجرام|signal|viber|imo|call\s*me|text\s*me|ring\s*me|dm\s*me|اتصل|كلمني|راسلني|رقمي|رقم|my\s*(number|num|no|phone|cell|mobile|line|digits)|number\s*is|reach\s*(me|out)|contact\s*me|hit\s*me\s*up|تواصل|موبايل|محمول|تليفون|هاتف|نمرتي|نمره)/i
+  /(whats?\s*app|whatsapp|\bwhats\b|\bwats|\bw?h?tsapp?\b|\bwtsp\b|\bphone\b|\bmobile\b|\bmob\b|\btel\b|\bcall\b|\bkall?emn|\bklmn|\bra2a?m|\brakam|\brqm|\bne?mra|واتس|واتساب|telegram|تليجرام|تلجرام|signal|viber|imo|call\s*me|text\s*me|ring\s*me|dm\s*me|اتصل|كلمني|راسلني|رقمي|رقم|my\s*(number|num|no|phone|cell|mobile|line|digits)|number\s*is|reach\s*(me|out)|contact\s*me|hit\s*me\s*up|تواصل|موبايل|محمول|تليفون|هاتف|نمرتي|نمره)/i
 
 /**
  * Fold a message to a digit-forward form: on top of `fold()`, turn spelled-out
@@ -145,7 +219,7 @@ const CONTACT_HINT =
  * share contact and a strict 8-digit-run threshold, because it does turn
  * ordinary words into short digit runs ("will" → "1i11" → "111").
  */
-export function normalizeForPhone(input: string, aggressive = false): string {
+export function normalizeForPhone(input: string, aggressive = false, lookalikeTokens = false): string {
   let t = numberWords(input)
   // Letters standing in for digits. Restricted to tokens that already contain a
   // digit unless `aggressive`, so "hello" is untouched in the normal path.
@@ -154,11 +228,25 @@ export function normalizeForPhone(input: string, aggressive = false): string {
     .map((tok) => {
       if (!aggressive && !/\d/.test(tok)) return tok
       const leet = tok.replace(/o/g, '0').replace(/[li|]/g, '1')
-      // s→5 and z→2 only in the aggressive pass; they are strong lookalikes but
-      // common enough in prose that the digit-containing pass shouldn't use them.
-      return aggressive ? leet.replace(/s/g, '5').replace(/z/g, '2') : leet
+      // s→5, z→2 and b→8 in the aggressive pass, and — with `lookalikeTokens` — in
+      // a token that is MOSTLY digits already ("O1O1234S678"), where the letters
+      // can only be standing in for digits. Off by default: in the padding scans
+      // those letters are separators ("12a34b56c78") and must stay letters.
+      const digits = (tok.match(/\d/g) || []).length
+      const letters = (tok.match(/\p{L}/gu) || []).length
+      const mostlyDigits = lookalikeTokens && digits >= 3 && digits >= letters
+      return aggressive || mostlyDigits ? leet.replace(/s/g, '5').replace(/z/g, '2').replace(/b/g, '8') : leet
     })
     .join('')
+  // A lone lookalike letter standing between digit groups: "0 1 O 1 2 3 4 S 6".
+  const SINGLE: Record<string, string> = { o: '0', l: '1', i: '1', s: '5', z: '2' }
+  for (let i = 0; i < 6; i++) {
+    const next = t.replace(/(\d[^\p{L}\p{N}]{1,2})([olisz])(?=[^\p{L}\p{N}]{1,2}\d)/gu, (_m, pre: string, c: string) => pre + SINGLE[c])
+    if (next === t) break
+    t = next
+  }
+  // …and a lone "o" opening a digit sequence: "O 1 0 1 2…".
+  t = t.replace(/(^|[^\p{L}\p{N}])o(?=[^\p{L}\p{N}]{1,2}\d[^\p{L}\p{N}]{1,2}\d)/gu, '$10')
   return t
 }
 
@@ -177,6 +265,28 @@ export function normalizeForPhone(input: string, aggressive = false): string {
  */
 function numberWords(input: string): string {
   let t = fold(input)
+  // Franco-Arabic number words first — some carry digits ("wa7ed", "arba3a").
+  for (const [re, d] of FRANCO_WORD) t = t.replace(re, d)
+  // Leet-spelled number words ("z3r0", "f1v3", "0ne") back to plain words, so
+  // the word pass below turns them into digits.
+  t = t.replace(/\b[a-z0-9]*[a-z][a-z0-9]*\b/g, (tok) => {
+    if (!/\d/.test(tok)) return tok
+    const asI = tok.replace(/[013457]/g, (d) => DELEET[d])
+    if (EN_NUMBER_WORDS.has(asI)) return asI
+    const asL = tok.replace(/[013457]/g, (d) => (d === '1' ? 'l' : DELEET[d]))
+    return EN_NUMBER_WORDS.has(asL) ? asL : tok
+  })
+  // "thirty four" / "thirty-four" → 34, a bare "thirty" → 30; teens → 11–19.
+  t = t.replace(
+    /\b(twenty|thirty|forty|fourty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b)?/g,
+    (_m, tens: string, unit?: string) => EN_TENS[tens] + (unit ? EN_WORD[unit] : '0'),
+  )
+  t = t.replace(/\b(eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)\b/g, (w) => EN_TEEN[w])
+  // Arabic teens, then "units و tens" (said units-first: اربعه وتلاتين = 34), then
+  // bare tens — all before the unit words they contain.
+  t = t.replace(AR_TEEN_RE, (w) => lookup(AR_TEEN, w))
+  t = t.replace(AR_COMPOUND_RE, (_m, u: string, tens: string) => lookup(AR_TENS, tens) + lookup(AR_UNIT, u))
+  t = t.replace(AR_TENS_RE, (w) => lookup(AR_TENS, w) + '0')
   // "double 5" → 55, "triple 7" → 777.
   t = t.replace(/\b(double|triple)\s+([a-z]+|\d)\b/g, (m, mult: string, w: string) => {
     const d = /\d/.test(w) ? w : EN_WORD[w]
@@ -358,8 +468,13 @@ export function containsPhoneNumber(text: string): boolean {
   const words = numberWords(text)
   // An 8+ digit run is a phone number (Egyptian mobile = 11, landline+area ≥ 8).
   if (longestDigitRun(compact) >= 8) return true
-  // Egyptian mobile prefixes (010/011/012/015) + body.
-  if (/01[0125]\d{6,8}/.test(compact)) return true
+  // The same, with lookalike letters inside mostly-digit tokens read as digits:
+  // "O1O1234S678" is 01012345678 to any reader.
+  const lookalike = collapseDigitSeparators(normalizeForPhone(text, false, true))
+  if (longestDigitRun(lookalike) >= 8 || /01[0125]\d{4}/.test(lookalike)) return true
+  // Egyptian mobile prefixes (010/011/012/015) + body. Seven digits is enough:
+  // "0101234" is most of a mobile, and the rest arrives in the next message.
+  if (/01[0125]\d{4,8}/.test(compact)) return true
   // International country-code forms.
   if (/(?:\+|00)\s*\d[\d\s.\-]{6,}/.test(norm)) return true
   // Letters used as separators — "A0101 S416 M3280", "0101x416x3280". A letter
@@ -705,6 +820,29 @@ export function combinesIntoPhoneNumber(previousBodies: string[], newBody: strin
 }
 
 /**
+ * Public listing comments are permanent and read together on one page, so a
+ * number split over several of them needs no "fragment" shape and no stated
+ * intent to be readable: "near 010 beach?" / "is the 1234 villa free?" /
+ * "5678 thanks" spells 01012345678 to anyone scrolling. Take the digits of each
+ * comment, and if the new comment plus a consecutive run of the author's
+ * earlier ones (oldest-first) adds up to EXACTLY a mobile — with or without the
+ * trunk 0 / country code — it is blocked. Exactness is what keeps a guest's
+ * dates and head-counts from ever adding up by accident.
+ */
+export function commentsSpellPhoneNumber(previousBodies: string[], newBody: string): boolean {
+  const digitsOf = (b: string) => digitsOnly(collapseDigitSeparators(normalizeForPhone(b)))
+  const latest = digitsOf(newBody)
+  if (!latest) return false
+  let acc = latest
+  if (EG_MOBILE_EXACT.test(acc)) return true
+  for (let i = previousBodies.length - 1; i >= 0 && acc.length <= 14; i--) {
+    acc = digitsOf(previousBodies[i]) + acc
+    if (EG_MOBILE_EXACT.test(acc)) return true
+  }
+  return false
+}
+
+/**
  * An address or link split over two messages ("kareem@gmail" then ".com",
  * "insta" then "kareem_x"). Only the immediately preceding message is joined to
  * the new one, and only when the new one is a short fragment — joining a whole
@@ -731,7 +869,7 @@ function completesContactWithPrevious(previousBodies: string[], newBody: string)
  * recent messages in the same thread.
  */
 export function combinesIntoContact(previousBodies: string[], newBody: string, surface: GuardSurface = 'chat'): GuardVerdict {
-  if (combinesIntoPhoneNumber(previousBodies, newBody)) {
+  if (combinesIntoPhoneNumber(previousBodies, newBody) || (surface === 'comment' && commentsSpellPhoneNumber(previousBodies, newBody))) {
     return { blocked: true, kind: 'phone', message: blockMessage('phone', surface) }
   }
   if (completesContactWithPrevious(previousBodies, newBody)) {

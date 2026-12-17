@@ -875,6 +875,40 @@ The two mobile apps carry the same rule again, by hand, in
 (`mobile/ios/Tests/run.sh`, `./gradlew testDebugUnitTest`). A change to
 `MIN_CAPACITY` or to the bedroom table belongs in all four files.
 
+## A host can rent out a single room
+
+Added 2026-12-16. Besides a whole place, a host can list **one private room** in a
+home they share. It is one more property type, **`Room`**, in `PROPERTY_TYPES`
+(`db.ts`) and every client picker, so no migration was needed; the explore
+`propertyType` filter and the AI search already carry it. Shared rooms (several
+guests in one bedroom) are deliberately **not** offered.
+
+**`src/lib/local/listing-room-policy.ts`** decides what a room must say:
+
+| Rule | Where |
+| --- | --- |
+| A Room has **exactly 1 bedroom**, same as Studio | `room: 1` in `MAX_BEDROOMS_BY_PROPERTY_TYPE` (listing-capacity-policy.ts) |
+| A Room must say whether its bathroom is **private or shared**: exactly one of the amenity tags `Private bathroom` / `Shared bathroom`. None → `bathroomRequired`, both → `bathroomConflict`, both 400 with the sentence from `roomProblemMessage` | `createListing`, `updateListingDetails` |
+| Any other type carries **neither** tag: `normalizeRoomAmenities` strips them, so turning a Room back into an Apartment drops "Shared bathroom" | same |
+
+The bathroom answer lives in the existing `amenities text[]` column, so it reaches
+every surface with no API shape change. Clients detect a room with
+`property_type = 'Room'` and read the tag to show "Private room · Private
+bathroom" on cards, on the listing page and on the booking screen.
+
+On the edit door `property_type` and `amenities` are judged as a **pair**, like
+bedrooms: whichever half the patch leaves out is read from the row.
+`{ property_type: 'Room' }` alone is refused unless the stored amenities already
+answer the bathroom question; `{ property_type: 'Apartment' }` alone also writes the
+amenities back without the tag.
+
+The file is byte-identical to the web project's copy;
+`scripts/check-listing-room-policy-parity.mjs` fails on drift (`npm run check` runs
+it). `test/unit/listing-room-policy.test.mjs` (the same file in both repos) covers
+type matching, the one-bedroom cap, reading/replacing the tag, both refusals, that
+other types always pass, and normalization on a type change. Mirrored by hand in
+iOS `ListingRoomPolicy.swift` and Android `ListingRoomPolicy.kt`.
+
 ## A night costs what the host said that night costs
 
 A listing carries one `price_per_night`, but a host does not want one price. They want
@@ -1476,6 +1510,7 @@ exemption, so check-in details belong in the stay guide, not in chat.
 | Reviews (`POST /api/local/reviews`) | `createReview` (reviews.ts) |
 | Listing title + description (`POST/PATCH /api/local/listings`) | `createListing`, `updateListingDetails` (db.ts) |
 | Profile name + bio (`PATCH /api/local/profile`) | `updateProfile` (auth.ts) |
+| Listing comments + host replies (`POST /api/local/listings/:id/comments`, `…/:commentId/reply`) | `createListingComment`, `replyToListingComment` (listing-comments.ts) — single-post check **and** the split check below |
 
 `users.age` is on the same screen but is **not** guarded here and cannot be: it is an
 integer column, so there is no text to read. It is held to a range instead — see *An
@@ -1483,6 +1518,24 @@ age is a number, not a channel*.
 
 `users.phone` is deliberately **exempt** — it is the user's own number and is only
 ever returned to themselves, never on a listing or a booking.
+
+**Listing comments are held to the strictest phone rules (2026-12-16).** Comments
+are public and permanent, so a number split over several of them is readable to
+everyone scrolling the page. On top of the single-post guard, every new comment is
+checked with `combinesIntoContact(previous, body, 'comment')` against the author's
+last 20 visible comments **on the same listing** (for a host reply: the host's other
+replies on that listing). For this surface `commentsSpellPhoneNumber` also fires
+when the new comment plus a consecutive run of earlier ones adds up to *exactly* an
+Egyptian mobile (trunk 0 / `+20` optional): "near 010 beach?" / "the 1234 villa?" /
+"5678 thanks" is blocked, while dates and head-counts can't add up by accident
+because the match is anchored at both ends. A hit is refused (400) and logged as a
+`split` policy violation. Gaps closed in the same change apply to every surface:
+lookalike letters inside a mostly-digit token (`O1O1234S678`) or standing alone
+between digit groups (`O 1 O 1 2 3 4 S 6 7 8`), leet number words (`z3r0 f1v3`),
+English teens/tens (`thirty four`), Franco-Arabic words (`wa7ed arba3a`), Arabic
+teens/tens and units-first compounds (`اربعه وتلاتين` = 34), a 7-digit partial mobile
+(`0101234`), and more intent words (`whats`, `phone`, `kalemny`, `ra2my`, …). Tests:
+`test/unit/contentguard-comments.test.mjs`.
 
 **How it resists evasion.** Every detector runs after one shared `fold()` pass:
 NFKD (which flattens fullwidth `０１０`, enclosed `⓪①`, and presentation forms),

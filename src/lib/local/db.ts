@@ -1,4 +1,5 @@
 import { pool } from './pool'
+import { checkRoomListing, normalizeRoomAmenities, roomProblemMessage } from './listing-room-policy'
 import { buildUserListWhere, hidesListings, orderBySql } from './user-admin-core'
 import type { UserListFilter, AccountStatus } from './user-admin-core'
 import { normalizeStatus } from './user-admin-core'
@@ -282,6 +283,10 @@ export interface SearchFilters {
 export interface Booking {
   id: string
   listing_id: string
+  /** The booked listing's property_type ('Room' = a private room, see listing-room-policy.ts). */
+  listing_property_type?: string | null
+  /** The booked listing's amenities — carries the room's bathroom tag. */
+  listing_amenities?: string[]
   user_id: string
   check_in: string
   check_out: string
@@ -1166,6 +1171,10 @@ const BOOKING_COLS = `
   COALESCE(l.cancellation_policy, 'moderate') AS cancellation_policy,
   COALESCE(l.check_in_time, '14:00') AS check_in_time,
   COALESCE(l.check_out_time, '12:00') AS check_out_time,
+  -- What kind of place was booked, so a booking screen can say "private room in
+  -- a shared home" (listing-room-policy.ts). The bathroom answer is an amenity tag.
+  l.property_type AS listing_property_type,
+  COALESCE(l.amenities, '{}') AS listing_amenities,
   to_char(b.cancelled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS cancelled_at,
   b.cancelled_by, b.cancelled_by_role, b.cancellation_policy AS booked_cancellation_policy,
   b.commission_rate,
@@ -1759,6 +1768,8 @@ export async function setListingOwnershipDoc(
 export const PROPERTY_TYPES = [
   'Apartment', 'House', 'Villa', 'Cabin', 'Studio', 'Loft', 'Chalet', 'Cottage',
   'Guest suite', 'Guest House',
+  // A single private room in a shared home — see listing-room-policy.ts.
+  'Room',
 ] as const
 
 /** Max photos on a listing (15) — defined in listing-image-core.ts so it is unit-tested. */
@@ -2104,6 +2115,37 @@ export async function updateListingDetails(
     if (!wk.length) return null
     storedWeekendPrice = wk[0].weekend_price ?? null
   }
+  // The property type and the amenities are a PAIR for a room listing (see
+  // listing-room-policy.ts): a Room must carry exactly one bathroom tag, and any
+  // other type carries neither. Same shape as the bedroom pair above —
+  // whichever half the patch leaves out is read from the row, and the pair that
+  // RESULTS from the save is judged. `{ property_type: 'Room' }` alone is
+  // refused unless the stored amenities already answer the bathroom question;
+  // `{ property_type: 'Apartment' }` alone quietly drops a stored tag.
+  const touchesRoomPair = patch.property_type !== undefined || patch.amenities !== undefined
+  let roomAmenitiesToStore: string[] | null = null
+  if (touchesRoomPair) {
+    let roomType: unknown = patch.property_type
+    let storedAmenities: string[] = []
+    if (patch.property_type === undefined || patch.amenities === undefined) {
+      const { rows: rp } = await pool.query(
+        `SELECT property_type, COALESCE(amenities, '{}') AS amenities FROM listings WHERE id = $1 AND host_id = $2`,
+        [listingId, hostUserId]
+      )
+      if (!rp.length) return null
+      if (patch.property_type === undefined) roomType = rp[0].property_type ?? null
+      storedAmenities = Array.isArray(rp[0].amenities) ? rp[0].amenities : []
+    }
+    const amenities = patch.amenities !== undefined ? assertAmenities(patch.amenities) : storedAmenities
+    const roomProblem = checkRoomListing(roomType, amenities)
+    if (roomProblem) throw new ListingInputError(roomProblemMessage(roomProblem))
+    const normalized = normalizeRoomAmenities(roomType, amenities)
+    // Written when the host sent amenities, or when the type change strips a
+    // bathroom tag that no longer applies. Otherwise the column is left alone,
+    // because an edit marks a listing for re-review.
+    const changed = normalized.length !== storedAmenities.length || normalized.some((a, i) => a !== storedAmenities[i])
+    if (patch.amenities !== undefined || changed) roomAmenitiesToStore = normalized
+  }
   const editProblem = checkListingEdit(patch, current)
   if (editProblem) throw new ListingInputError(listingCompletenessProblemMessage(editProblem))
 
@@ -2175,7 +2217,8 @@ export async function updateListingDetails(
   }
   if (patch.beds !== undefined) put('beds', assertCapacity(patch.beds, 'beds', 1))
   if (patch.bathrooms !== undefined) put('bathrooms', assertCapacity(patch.bathrooms, 'bathrooms', 1))
-  if (patch.amenities !== undefined) put('amenities', assertAmenities(patch.amenities))
+  // Validated and normalized with the room pair above.
+  if (roomAmenitiesToStore !== null) put('amenities', roomAmenitiesToStore)
   if (patch.ownership_doc !== undefined) {
     put('ownership_doc', assertOwnershipDoc(patch.ownership_doc))
   }
@@ -2929,6 +2972,12 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
   const beds = assertCapacity(input.beds, 'beds', 1)
   const bathrooms = assertCapacity(input.bathrooms, 'bathrooms', 1)
   const maxGuests = assertCapacity(input.maxGuests, 'guests', 2)
+  // A room must say whether its bathroom is private or shared; other types never
+  // carry those tags. See listing-room-policy.ts.
+  const rawAmenities = input.amenities === undefined ? [] : assertAmenities(input.amenities)
+  const roomProblem = checkRoomListing(propertyType, rawAmenities)
+  if (roomProblem) throw new ListingInputError(roomProblemMessage(roomProblem))
+  const amenities = normalizeRoomAmenities(propertyType, rawAmenities)
   // A number in the listing copy reaches every guest at once, so the same guard
   // the chat runs applies to the fields a host writes freely.
   await guardContent(hostUserId, title, 'listing')
@@ -3003,7 +3052,7 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
       price, bedrooms, beds,
       bathrooms, maxGuests,
       propertyType, resort.region, lat, lng, genReservationCode(),
-      input.amenities ?? [], normalizePolicy(input.cancellationPolicy), ownershipDoc,
+      amenities, normalizePolicy(input.cancellationPolicy), ownershipDoc,
       clampDiscount(input.weeklyDiscount), clampDiscount(input.monthlyDiscount),
       weekendRate, JSON.stringify(monthsCheck.value),
       resort.resort_id, resort.resort_name, weekendSchedule.days,

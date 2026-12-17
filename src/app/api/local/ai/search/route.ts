@@ -14,7 +14,7 @@ const CORS = {
 }
 
 const AMENITIES = ['WiFi', 'Pool', 'Kitchen', 'Air conditioning', 'Free parking', 'Washer', 'TV', 'Heating', 'Workspace', 'Gym', 'Beach access', 'Pets allowed', 'Hot tub', 'BBQ grill', 'Breakfast']
-const PROPERTY_TYPES = ['Apartment', 'Chalet', 'House', 'Villa']
+const PROPERTY_TYPES = ['Apartment', 'Chalet', 'House', 'Villa', 'Room']
 
 export async function OPTIONS() {
   return new Response(null, {

@@ -78,6 +78,9 @@ export const MAX_BEDROOMS_BY_PROPERTY_TYPE: Readonly<Record<string, number>> = {
   chalet: 6,
   cottage: 4,
   'guest suite': 2,
+  // A private room in a shared home (added 2026-12-16): the room IS the
+  // bedroom, exactly like a studio. See listing-room-policy.ts.
+  room: 1,
 }
 
 /**

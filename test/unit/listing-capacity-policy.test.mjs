@@ -209,6 +209,7 @@ describe('the bedroom ceiling — product’s per-property-type table', () => {
     ['Chalet', 6],
     ['Cottage', 4],
     ['Guest suite', 2],
+    ['Room', 1], // a private room in a shared home, added 2026-12-16
   ]
 
   test('every type accepts its maximum and refuses one more', () => {

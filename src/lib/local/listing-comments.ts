@@ -1,7 +1,7 @@
 import { pool } from './pool'
 import { createNotification } from './notifications'
 import { sendPush } from './push'
-import { guardContent } from './moderation'
+import { guardContent, guardSplitContent } from './moderation'
 import {
   ADMIN_COMMENT_LIMIT,
   COMMENT_PAGE_LIMIT,
@@ -95,6 +95,20 @@ export async function createListingComment(listingId: string, userId: string, ra
   const check = checkCommentBody(raw, 'comment')
   if (!check.ok) throw new CommentError(check.error)
   await guardContent(userId, check.body, 'comment', { type: 'listing', id: listingId })
+  // A number split over several of this author's comments on the same listing.
+  const prior = await pool.query(
+    `SELECT body FROM listing_comments
+      WHERE listing_id = $1 AND user_id = $2 AND deleted_at IS NULL
+      ORDER BY created_at DESC LIMIT 20`,
+    [listingId, userId],
+  )
+  await guardSplitContent(
+    userId,
+    prior.rows.map((r: { body: string }) => r.body).reverse(),
+    check.body,
+    'comment',
+    { type: 'listing', id: listingId },
+  )
 
   const { rows } = await pool.query(
     `INSERT INTO listing_comments (listing_id, user_id, body) VALUES ($1, $2, $3) RETURNING id`,
@@ -294,6 +308,21 @@ export async function replyToListingComment(
   const check = checkCommentBody(raw, 'reply')
   if (!check.ok) throw new CommentError(check.error)
   await guardContent(hostId, check.body, 'comment', { type: 'listing', id: listingId })
+  // A number split over the host's replies on this listing. The reply being
+  // replaced (re-answering this comment) is not part of the page any more.
+  const priorReplies = await pool.query(
+    `SELECT host_reply FROM listing_comments
+      WHERE listing_id = $1 AND id <> $2 AND host_reply IS NOT NULL AND deleted_at IS NULL
+      ORDER BY host_replied_at DESC LIMIT 20`,
+    [listingId, commentId],
+  )
+  await guardSplitContent(
+    hostId,
+    priorReplies.rows.map((r: { host_reply: string }) => r.host_reply).reverse(),
+    check.body,
+    'comment',
+    { type: 'listing', id: listingId },
+  )
 
   await pool.query(
     `UPDATE listing_comments SET host_reply = $2, host_replied_at = now() WHERE id = $1`,
