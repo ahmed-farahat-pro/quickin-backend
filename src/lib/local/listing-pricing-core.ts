@@ -39,6 +39,22 @@ export type WeekendPriceResult =
   | { ok: false; problem: WeekendPriceProblem }
 
 /**
+ * A typed price with its Arabic-keyboard characters written the ASCII way, so
+ * `٢٥٠٠` is the 2500 it plainly is. `Number()` only reads ASCII digits.
+ *
+ * Folds Arabic-Indic (٠-٩) and Persian (۰-۹) digits, turns the Arabic decimal
+ * separator `٫` into a dot, and drops the Arabic thousands separator `٬` where it
+ * really groups thousands. Everything else is left for the caller to judge: an
+ * ASCII `1,500` is ambiguous and is still refused.
+ */
+export function toAsciiPrice(s: string): string {
+  return s
+    .replace(/[\u0660-\u0669\u06F0-\u06F9]/g, (d) => String((d.codePointAt(0) as number) & 0xf))
+    .replace(/\u066B/g, '.')
+    .replace(/(\d)\u066C(?=\d{3}(?!\d))/g, '$1')
+}
+
+/**
  * Validate what the host typed (or what a client sent) for `weekend_price`.
  *
  * Empty is fine and means "no weekend rate": `undefined`, `null`, `''` and a
@@ -50,7 +66,7 @@ export function checkWeekendPrice(input: unknown): WeekendPriceResult {
   if (typeof input === 'string' && input.trim() === '') return { ok: true, value: null }
   // `Number(true)` is 1 and `Number([])` is 0 — neither is a price a host typed.
   if (typeof input !== 'number' && typeof input !== 'string') return { ok: false, problem: 'notANumber' }
-  const n = Number(input)
+  const n = Number(typeof input === 'string' ? toAsciiPrice(input) : input)
   if (!Number.isFinite(n)) return { ok: false, problem: 'notANumber' }
   if (n <= 0) return { ok: false, problem: 'notPositive' }
   return { ok: true, value: n }

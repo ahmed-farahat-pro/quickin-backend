@@ -13,6 +13,7 @@ import {
   DEFAULT_WEEKEND_DAYS,
   checkWeekendDays,
   checkWeekendPrice,
+  toAsciiPrice,
   normalizeWeekendDays,
   resolveWeekendSchedule,
   weekendDaysMessage,
@@ -89,6 +90,35 @@ describe('checkWeekendPrice — a real rate still gets through', () => {
   test('fractions and the smallest positive rate are prices', () => {
     assert.equal(valueOf('0.5'), 0.5)
     assert.equal(valueOf(1), 1)
+  })
+})
+
+describe('checkWeekendPrice — a rate typed on an Arabic keyboard', () => {
+  test('Arabic-Indic and Persian digits are the same rate', () => {
+    assert.equal(valueOf('٢٥٠٠'), 2500)
+    assert.equal(valueOf('۲۵۰۰'), 2500)
+    assert.equal(valueOf(' ٢5٠0 '), 2500)
+    assert.equal(toAsciiPrice('٠١٢٣٤٥٦٧٨٩'), '0123456789')
+    assert.equal(toAsciiPrice('۰۱۲۳۴۵۶۷۸۹'), '0123456789')
+  })
+
+  test('Arabic separators are read as what they are', () => {
+    assert.equal(valueOf('٢٥٠٠٫٥'), 2500.5)
+    assert.equal(valueOf('٢٬٥٠٠'), 2500)
+    assert.equal(valueOf('١٬٢٥٠٬٠٠٠'), 1250000)
+    // Not a thousands group, so not guessed at.
+    assert.equal(problemOf('٢٬٥'), 'notANumber')
+  })
+
+  test('zero and junk are still refused', () => {
+    assert.equal(problemOf('٠'), 'notPositive')
+    assert.equal(problemOf('-٢٠٠'), 'notPositive')
+    assert.equal(problemOf('٢٥٠٠ جنيه'), 'notANumber')
+  })
+
+  test('the month rates follow the same rule', () => {
+    assert.deepEqual(monthsOf({ 7: '٨٥٠٠' }), { 7: 8500 })
+    assert.deepEqual(monthsProblemOf({ 8: '٠' }), ['notPositive', 8])
   })
 })
 
