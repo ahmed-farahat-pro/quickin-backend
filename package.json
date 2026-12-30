@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "next dev -p 4000",
     "migrate-cross-db": "node scripts/migrate-cross-db.mjs",
-    "build": "if [ \"$RUN_MIGRATION\" = \"1\" ]; then node scripts/migrate-cross-db.mjs; fi && next build",
+    "build": "if [ \"$RUN_MIGRATION\" = \"1\" ]; then node scripts/migrate-cross-db.mjs; fi && if [ \"$VERCEL_ENV\" = \"production\" ]; then node scripts/migrate-monthly-weekend-prices.mjs; fi && next build",
     "start": "next start -p 4000",
     "test": "node --test scripts/_guardtest.mjs \"test/unit/*.test.mjs\"",
     "test:watch": "node --test --watch \"test/unit/*.test.mjs\"",
