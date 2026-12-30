@@ -21,6 +21,7 @@ import {
   MAX_LISTING_PHOTOS,
   fitsPhotoCap,
   parseImageDataUrl,
+  photosForCreate,
 } from '../../src/lib/local/listing-image-core.ts'
 
 /** The opening bytes of a real JPEG, as a host's browser would send them. */
@@ -131,5 +132,16 @@ describe('MAX_LISTING_PHOTOS / fitsPhotoCap', () => {
 
   test('the old cap of 10 no longer refuses an 11th photo', () => {
     assert.equal(fitsPhotoCap(10, 1), true)
+  })
+
+  test('a create keeps all 15 photos, in order, rather than the first 10', () => {
+    const fifteen = Array.from({ length: 15 }, (_, i) => `${BLOB_URL}?${i}`)
+    assert.deepEqual(photosForCreate(fifteen), fifteen)
+    assert.deepEqual(photosForCreate([...fifteen, BLOB_URL]), fifteen)
+  })
+
+  test('a create drops blanks and non-strings before counting', () => {
+    assert.deepEqual(photosForCreate([' ', null, ` ${BLOB_URL} `, 7]), [BLOB_URL])
+    assert.deepEqual(photosForCreate(undefined), [])
   })
 })

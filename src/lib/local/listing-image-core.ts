@@ -140,3 +140,12 @@ export const MAX_LISTING_PHOTOS = 15
 export function fitsPhotoCap(existing: number, adding: number): boolean {
   return existing + adding <= MAX_LISTING_PHOTOS
 }
+
+/** The photos a create request may store: blanks dropped, order kept (first =
+ *  cover), and no more than MAX_LISTING_PHOTOS. */
+export function photosForCreate(images: readonly unknown[] | null | undefined): string[] {
+  return (images ?? [])
+    .filter((u): u is string => typeof u === 'string' && u.trim() !== '')
+    .map((u) => u.trim())
+    .slice(0, MAX_LISTING_PHOTOS)
+}

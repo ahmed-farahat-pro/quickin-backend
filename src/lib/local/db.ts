@@ -1774,7 +1774,7 @@ export const PROPERTY_TYPES = [
 
 /** Max photos on a listing (15) — defined in listing-image-core.ts so it is unit-tested. */
 export { MAX_LISTING_PHOTOS } from './listing-image-core'
-import { MAX_LISTING_PHOTOS, fitsPhotoCap } from './listing-image-core'
+import { MAX_LISTING_PHOTOS, fitsPhotoCap, photosForCreate } from './listing-image-core'
 
 /** Max chars for an inline image (data: URL) — same budget as the ownership doc. */
 const MAX_IMAGE_CHARS = 3_500_000
@@ -3060,10 +3060,10 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
     ]
   )
   const id = rows[0].id as string
-  const images = (input.images ?? []).filter((u) => typeof u === 'string' && u.trim()).slice(0, 10)
+  const images = photosForCreate(input.images)
   // The listing row exists, so its id can group the photos in Blob. Uploaded
   // here rather than inline in the loop so all of them go up concurrently.
-  const storedImages = await storeListingPhotos(id, images.map((u) => u.trim()))
+  const storedImages = await storeListingPhotos(id, images)
   for (let i = 0; i < storedImages.length; i++) {
     await pool.query(`INSERT INTO listing_images (listing_id, url, "order") VALUES ($1,$2,$3)`, [id, storedImages[i], i])
   }
