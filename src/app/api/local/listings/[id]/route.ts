@@ -15,7 +15,7 @@ import { getUserFromRequest } from '@/lib/local/auth'
 // PATCH /api/local/listings/:id → the listing's HOST edits any part of it:
 //        details (title, description, location, country, region, lat/lng, property_type,
 //        max_guests, bedrooms, beds, bathrooms, amenities), pricing (price_per_night,
-//        weekend_price, weekend_days, monthly_prices, weekly/monthly_discount), cancellation_policy,
+//        weekend_price, weekend_days, monthly_prices, monthly_weekend_prices, weekly/monthly_discount), cancellation_policy,
 //        ownership_doc, and the photo set (images).
 //        Only the keys present in the body are written. EVERY edit sends the listing
 //        back to the admin queue (approval_status='pending', is_published=false) — the
@@ -65,6 +65,7 @@ const FIELD_KEYS: Record<keyof ListingPatch, string[]> = {
   weekend_price: ['weekend_price', 'weekendPrice'],
   weekend_days: ['weekend_days', 'weekendDays'],
   monthly_prices: ['monthly_prices', 'monthlyPrices'],
+  monthly_weekend_prices: ['monthly_weekend_prices', 'monthlyWeekendPrices'],
   weekly_discount: ['weekly_discount', 'weeklyDiscount'],
   monthly_discount: ['monthly_discount', 'monthlyDiscount'],
   cancellation_policy: ['cancellation_policy', 'cancellationPolicy'],

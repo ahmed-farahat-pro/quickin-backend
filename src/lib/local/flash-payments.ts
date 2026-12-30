@@ -7,7 +7,7 @@
 // file is the SQL and the side effects around them. Schema:
 // scripts/migrate-flash.mjs.
 import { pool } from './pool'
-import { getBookingById, getPaymentConfig } from './db'
+import { declineDisplacedRequests, getBookingById, getPaymentConfig, paidAfterCancelBody } from './db'
 import type { Booking } from './db'
 import { canPay } from './payment-flow-core'
 import { createNotification } from './notifications'
@@ -174,7 +174,38 @@ export async function startFlashCheckout(bookingId: string, userId: string): Pro
      RETURNING ${ROW_COLS}`,
     [booking.id, userId, aggregatorOrderId, order.id, amountCents, order.paymentLink, FLASH_ORDER_VALIDITY_SECONDS],
   )
+  // The host may have called the stay off while Flash was minting the link.
+  const now = await getBookingById(booking.id)
+  if (now && isPaid(now)) return view(await latestOrder(booking.id), now)
+  if (!now || !canPay({ ...now, payment_state: now.payment_status })) {
+    await closeOpenFlashOrder(booking.id, 'Reservation no longer payable')
+    throw new FlashCheckoutError('This reservation cannot be paid right now', 409, 'not_payable')
+  }
   return view(rows[0] as FlashOrderRow, booking)
+}
+
+/** Ask Flash about an open checkout, so a payment we haven't heard of yet is applied
+ *  before anyone decides on the booking. Best-effort. */
+export async function settleOpenFlashOrder(bookingId: string): Promise<void> {
+  try {
+    const row = await latestOrder(bookingId)
+    if (row && isOpenFlashStatus(normalizeFlashStatus(row.status))) await refreshFromFlash(row)
+  } catch (e) {
+    console.error('[flash] status refresh failed', e)
+  }
+}
+
+/** Kill the payable link of a reservation that is over. Best-effort: a payment that
+ *  slips through is still recorded by the read-back, and becomes a refund. */
+export async function closeOpenFlashOrder(bookingId: string, reason: string): Promise<void> {
+  try {
+    const row = await latestOrder(bookingId)
+    if (!row || !isOpenFlashStatus(normalizeFlashStatus(row.status))) return
+    await cancelFlashOrder(row.aggregator_order_id, reason).catch(() => false)
+    await refreshFromFlash(row)
+  } catch (e) {
+    console.error('[flash] closing the checkout failed', e)
+  }
 }
 
 /**
@@ -273,13 +304,24 @@ export async function applyFlashStatus(
     client.release()
   }
 
-  if (newlyPaid) await announcePaid(newlyPaid.booking_id, newlyPaid.user_id).catch((e) => console.error('[flash] notify failed', e))
+  if (newlyPaid) {
+    await announcePaid(newlyPaid.booking_id, newlyPaid.user_id).catch((e) => console.error('[flash] notify failed', e))
+    await declineDisplacedRequests(newlyPaid.booking_id)
+  }
   return true
 }
 
 async function announcePaid(bookingId: string, guestId: string): Promise<void> {
   const b = await getBookingById(bookingId)
   const title = b?.title ?? 'your stay'
+  // Paid on a link that outlived the reservation: the guest is owed a refund, and
+  // the host has nothing to be told about.
+  if (b?.status === 'cancelled') {
+    const body = paidAfterCancelBody(title, b.refund_percent)
+    await createNotification(guestId, { type: 'payment_approved', title: 'Payment received', body, link: '/reservations' })
+    await sendPush(guestId, { title: 'Payment update', body, link: '/reservations' })
+    return
+  }
   await createNotification(guestId, {
     type: 'payment_approved',
     title: 'Payment confirmed',

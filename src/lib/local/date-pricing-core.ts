@@ -249,6 +249,9 @@ export interface PricingRules {
   basePrice: number
   /** listings.weekend_price, or null/undefined for "no weekend rate". */
   weekendPrice?: number | null
+  /** listings.monthly_weekend_prices — { "1".."12": weekend nightly }. Beats
+   *  `weekendPrice` in the months it names. */
+  monthlyWeekendPrices?: Record<string, unknown> | null
   /** listings.weekend_days (0=Sun … 6=Sat). Defaults to Fri+Sat. */
   weekendDays?: readonly number[] | null
   /** listings.monthly_prices — { "1".."12": nightly }. */
@@ -283,7 +286,8 @@ export function resolveNightPrice(date: string, rules: PricingRules): NightPrice
   const custom = money(rules.datePrices?.[date])
   if (custom !== null) return { date, price: custom, source: 'custom' }
 
-  const weekend = money(rules.weekendPrice)
+  const weekend =
+    money(rules.monthlyWeekendPrices?.[String(monthOf(date))]) ?? money(rules.weekendPrice)
   if (weekend !== null) {
     const days = rules.weekendDays && rules.weekendDays.length > 0 ? rules.weekendDays : DEFAULT_WEEKEND_DAYS
     if (days.includes(dayOfWeek(date))) return { date, price: weekend, source: 'weekend' }
@@ -711,8 +715,8 @@ export function stayDiscountFactorSql(
 }
 
 /**
- * The seasonal rungs of the nightly ladder, as SQL: weekend rate, then that month's
- * rate, then the base price. `sqlWithDatePrice` puts the host's pinned calendar day
+ * The seasonal rungs of the nightly ladder, as SQL: weekend rate (that month's own,
+ * else the flat one), then that month's rate, then the base price. `sqlWithDatePrice` puts the host's pinned calendar day
  * above all of it.
  *
  * The SQL twin of resolveNightPrice() above, and it exists because the twins had
@@ -733,7 +737,7 @@ export function perNightSeasonalSql(dateExpr: string, listingAlias = 'l'): strin
   return `
   CASE
     WHEN ${weekendNightSql(dateExpr, l)}
-      THEN ${l}.weekend_price
+      THEN ${weekendRateSql(dateExpr, l)}
     WHEN (${l}.monthly_prices ->> ${month}) ~ '^[0-9.]+$'
       THEN (${l}.monthly_prices ->> ${month})::numeric
     ELSE ${l}.price_per_night
@@ -754,6 +758,15 @@ export function weekendDaysSql(listingAlias = 'l'): string {
 }
 
 /**
+ * SQL for the weekend rate in force in a night's month: that month's entry in
+ * `monthly_weekend_prices`, else the flat `weekend_price`, else NULL.
+ */
+export function weekendRateSql(dateExpr: string, listingAlias = 'l'): string {
+  const entry = `(${listingAlias}.monthly_weekend_prices ->> EXTRACT(MONTH FROM (${dateExpr}))::int::text)`
+  return `COALESCE(CASE WHEN ${entry} ~ '^[0-9.]+$' THEN NULLIF(${entry}::numeric, 0) END, ${listingAlias}.weekend_price)`
+}
+
+/**
  * SQL for "this night is charged at the weekend rate" — a rate exists AND the
  * night falls on one of the listing's weekend days.
  *
@@ -766,6 +779,6 @@ export function weekendDaysSql(listingAlias = 'l'): string {
  * disagree.
  */
 export function weekendNightSql(dateExpr: string, listingAlias = 'l'): string {
-  return `${listingAlias}.weekend_price IS NOT NULL
+  return `${weekendRateSql(dateExpr, listingAlias)} IS NOT NULL
          AND EXTRACT(DOW FROM (${dateExpr}))::int = ANY(${weekendDaysSql(listingAlias)})`
 }

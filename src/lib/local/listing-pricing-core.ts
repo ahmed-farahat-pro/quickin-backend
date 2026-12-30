@@ -318,11 +318,44 @@ const MONTH_NAMES = [
  * A host with one bad month among twelve fields needs to be told which one; a
  * bare "seasonal price must be greater than 0" sends them hunting.
  */
-export function monthPriceMessage(problem: MonthPriceProblem, month: number): string {
-  const name = MONTH_NAMES[month - 1] ?? `Month ${month}`
+export function monthPriceMessage(
+  problem: MonthPriceProblem,
+  month: number,
+  /** Which of the two month maps it came from: `monthly_prices` or
+   *  `monthly_weekend_prices`. */
+  kind: 'nightly' | 'weekend' = 'nightly'
+): string {
+  const monthName = MONTH_NAMES[month - 1] ?? `Month ${month}`
+  const name = kind === 'weekend' ? `${monthName} weekend` : monthName
   return problem === 'notPositive'
     ? `${name} price must be greater than 0`
     : `${name} price must be a number`
+}
+
+// ---------------------------------------------------------------------------
+// Weekend rates per month
+// ---------------------------------------------------------------------------
+//
+// `listings.monthly_weekend_prices` has the same shape as `monthly_prices` and is
+// validated by the same checkMonthlyPrices. It sits directly above the flat
+// weekend rate:
+//
+//     host calendar → that month's weekend rate → weekend_price → month → base
+//
+// It exists because one flat weekend rate cannot suit a listing whose months
+// differ: 2,750 is dearer than a January weekday and a quarter of an August one.
+
+/**
+ * Any one weekend rate this listing charges, or null when it has none. What
+ * resolveWeekendSchedule needs as its `price`: the day set matters as soon as
+ * EITHER the flat rate or a single month's weekend rate is set.
+ */
+export function anyWeekendRate(
+  flat: number | null | undefined,
+  monthlyWeekend: Record<string, number> | null | undefined
+): number | null {
+  if (typeof flat === 'number' && flat > 0) return flat
+  return Object.values(monthlyWeekend ?? {}).find((n) => typeof n === 'number' && n > 0) ?? null
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,47 @@ export function holdsDatesSql(alias = 'b'): string {
 }
 
 /**
+ * SQL: is this pending request unacceptable right now because the host has already
+ * accepted someone else for overlapping nights? Drives `accept_blocked` on the host
+ * inbox and keeps the unanswered-request sweep from chasing a host who cannot answer.
+ *
+ * The request itself stays pending — it is only declined once the accepted guest's
+ * payment is confirmed (db.ts → declineDisplacedRequests).
+ */
+export function acceptBlockedSql(alias = 'b'): string {
+  return `(${alias}.status = 'pending' AND EXISTS (
+    SELECT 1 FROM bookings held
+     WHERE held.listing_id = ${alias}.listing_id AND held.id <> ${alias}.id
+       AND ${holdsDatesSql('held')}
+       AND held.check_in < ${alias}.check_out AND held.check_out > ${alias}.check_in))`
+}
+
+/** Payment states that mean money was confirmed at some point. */
+const SETTLED_PAYMENT_STATES = ['paid', 'refunded', 'voided'] as const
+
+/**
+ * May the host call off a reservation they accepted? Only until the payment is
+ * CONFIRMED. A transfer screenshot still under review does not lock it: if that
+ * transfer turns out to be real, the guest is owed all of it back and the booking
+ * lands in the /ops refunds queue.
+ */
+export function hostCanCancel(b: {
+  status?: string | null
+  payment_status?: string | null
+  paid_at?: string | null
+}): boolean {
+  if (String(b.status ?? '').trim().toLowerCase() !== 'confirmed' || b.paid_at) return false
+  const state = String(b.payment_status ?? 'unpaid').trim().toLowerCase()
+  return !(SETTLED_PAYMENT_STATES as readonly string[]).includes(state)
+}
+
+/** The same rule as SQL. */
+export function hostCanCancelSql(alias = 'b'): string {
+  return `(${alias}.status = 'confirmed' AND ${alias}.paid_at IS NULL
+    AND COALESCE(${alias}.payment_status, 'unpaid') NOT IN (${SETTLED_PAYMENT_STATES.map((s) => `'${s}'`).join(', ')}))`
+}
+
+/**
  * Do two half-open date ranges [start, end) collide?
  *
  * Half-open is what makes a same-day turnover legal: one guest checking out on the

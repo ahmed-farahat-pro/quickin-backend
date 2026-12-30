@@ -22,7 +22,7 @@ import {
   CANCELLATION_POLICIES,
   type CancellationPolicy,
 } from './cancellation-core'
-import { BookingConflictError, holdsDatesSql } from './availability-core'
+import { acceptBlockedSql, BookingConflictError, holdsDatesSql, hostCanCancelSql } from './availability-core'
 import { cairoToday, fromPriceRawSql, fromPriceWindow } from './from-price-core'
 import { resolveResortSelection } from './resorts'
 import { normalizeResortName, validateResortName, REGION_VALUES } from './resort-core'
@@ -115,6 +115,7 @@ import {
   resolveWeekendSchedule,
   weekendDaysMessage,
   weekendPriceMessage,
+  anyWeekendRate,
 } from './listing-pricing-core'
 
 export type { PaymentConfig }
@@ -184,12 +185,16 @@ export interface Listing {
    *  needs it to preview which nights cost more, exactly as the host does. */
   weekend_days: number[] | null
   monthly_prices: Record<string, number>
+  /** Weekend nightly rate per month, "1".."12". Beats `weekend_price` in the
+   *  months it names. Same projection as the other prices. */
+  monthly_weekend_prices: Record<string, number>
   /** The commission rate these prices were projected with (0.1 = 10%). */
   commission_rate?: number
   /** Host projection only — what a guest is quoted for the same nights. */
   guest_price_per_night?: number
   guest_weekend_price?: number | null
   guest_monthly_prices?: Record<string, number>
+  guest_monthly_weekend_prices?: Record<string, number>
   currency: string
   bedrooms: number | null
   beds: number | null
@@ -402,26 +407,29 @@ export function fromPriceLateral(startParam: number, endParam: number): string {
 /** The guest-facing "From" price column; needs fromPriceLateral in scope. */
 export const FROM_PRICE_COL = `${sqlWithCommission('fp.from_raw')}::float8 AS from_price`
 
-/** Mark up every entry of the monthly_prices jsonb map, dropping junk values. */
-const MONTHLY_GUEST_SQL = `COALESCE((
+/** Mark up every entry of a month → price jsonb map, dropping junk values. */
+const monthlyGuestSql = (column: 'monthly_prices' | 'monthly_weekend_prices') => `COALESCE((
     SELECT jsonb_object_agg(mp.k, ${sqlWithCommission('mp.v::numeric')})
-      FROM jsonb_each_text(COALESCE(l.monthly_prices, '{}'::jsonb)) AS mp(k, v)
+      FROM jsonb_each_text(COALESCE(l.${column}, '{}'::jsonb)) AS mp(k, v)
      WHERE mp.v ~ '^[0-9.]+$'
   ), '{}'::jsonb)`
 
 const GUEST_PRICE_COLS = `
   ${sqlWithCommission('l.price_per_night')}::float8 AS price_per_night,
   ${sqlWithCommission('l.weekend_price')}::float8 AS weekend_price,
-  ${MONTHLY_GUEST_SQL} AS monthly_prices,
+  ${monthlyGuestSql('monthly_prices')} AS monthly_prices,
+  ${monthlyGuestSql('monthly_weekend_prices')} AS monthly_weekend_prices,
   ${COMMISSION_RATE_SQL}::float8 AS commission_rate,`
 
 const HOST_PRICE_COLS = `
   l.price_per_night::float8 AS price_per_night,
   l.weekend_price::float8 AS weekend_price,
   COALESCE(l.monthly_prices, '{}'::jsonb) AS monthly_prices,
+  COALESCE(l.monthly_weekend_prices, '{}'::jsonb) AS monthly_weekend_prices,
   ${sqlWithCommission('l.price_per_night')}::float8 AS guest_price_per_night,
   ${sqlWithCommission('l.weekend_price')}::float8 AS guest_weekend_price,
-  ${MONTHLY_GUEST_SQL} AS guest_monthly_prices,
+  ${monthlyGuestSql('monthly_prices')} AS guest_monthly_prices,
+  ${monthlyGuestSql('monthly_weekend_prices')} AS guest_monthly_weekend_prices,
   ${COMMISSION_RATE_SQL}::float8 AS commission_rate,`
 
 /** Everything that isn't a price — identical in both projections. */
@@ -1611,7 +1619,8 @@ export async function getStayQuote(listingId: string, checkIn: string, checkOut:
             -- drifting apart is exactly how a guest gets quoted one price and
             -- billed another.
             (${stayDiscountPercentSql('$2', '$3')})::int AS discount_percent,
-            (l.weekend_price IS NOT NULL OR l.monthly_prices <> '{}'::jsonb) AS has_seasonal,
+            (l.weekend_price IS NOT NULL OR l.monthly_prices <> '{}'::jsonb
+             OR l.monthly_weekend_prices <> '{}'::jsonb) AS has_seasonal,
             l.currency
        FROM listings l,
             generate_series($2::date, $3::date - interval '1 day', interval '1 day') AS d
@@ -1787,7 +1796,7 @@ export const EDITABLE_LISTING_FIELDS = [
   'property_type', 'max_guests', 'bedrooms', 'beds', 'bathrooms', 'amenities',
   'ownership_doc', 'images',
   // Commercial — what the host tunes day to day.
-  'price_per_night', 'weekend_price', 'weekend_days', 'monthly_prices',
+  'price_per_night', 'weekend_price', 'weekend_days', 'monthly_prices', 'monthly_weekend_prices',
   'weekly_discount', 'monthly_discount', 'cancellation_policy',
   // House rules.
   'check_in_time', 'check_out_time',
@@ -2016,6 +2025,8 @@ export interface ListingPatch {
    *  refused under a real rate rather than guessed at. */
   weekend_days?: unknown
   monthly_prices?: unknown
+  /** Weekend rate per month. Omitted = leave the stored map alone; `{}` clears it. */
+  monthly_weekend_prices?: unknown
   weekly_discount?: unknown
   monthly_discount?: unknown
   cancellation_policy?: unknown
@@ -2103,17 +2114,22 @@ export async function updateListingDetails(
     // refuse, and the type edit passes through untouched.
     if (patch.bedrooms === undefined) bedroomsToJudge = pair[0].bedrooms ?? undefined
   }
-  const touchesWeekend = patch.weekend_price !== undefined || patch.weekend_days !== undefined
+  const touchesWeekend =
+    patch.weekend_price !== undefined ||
+    patch.weekend_days !== undefined ||
+    patch.monthly_weekend_prices !== undefined
   let storedWeekendPrice: number | null = null
-  if (touchesWeekend && patch.weekend_price === undefined) {
+  let storedWeekendMonths: Record<string, number> = {}
+  if (touchesWeekend && (patch.weekend_price === undefined || patch.monthly_weekend_prices === undefined)) {
     const { rows: wk } = await pool.query(
-      `SELECT weekend_price::float8 AS weekend_price FROM listings WHERE id = $1 AND host_id = $2`,
+      `SELECT weekend_price::float8 AS weekend_price, monthly_weekend_prices FROM listings WHERE id = $1 AND host_id = $2`,
       [listingId, hostUserId]
     )
     // Same as the read above: a miss is a listing that isn't theirs, and it gets
     // the null the UPDATE would have returned.
     if (!wk.length) return null
     storedWeekendPrice = wk[0].weekend_price ?? null
+    storedWeekendMonths = wk[0].monthly_weekend_prices ?? {}
   }
   // The property type and the amenities are a PAIR for a room listing (see
   // listing-room-policy.ts): a Room must carry exactly one bathroom tag, and any
@@ -2241,19 +2257,31 @@ export async function updateListingDetails(
       rate = checked.value === null ? null : Math.round(checked.value)
       put('weekend_price', rate)
     }
-    if (patch.weekend_days === undefined) {
+    let weekendMonths = storedWeekendMonths
+    if (patch.monthly_weekend_prices !== undefined) {
+      const checked = checkMonthlyPrices(patch.monthly_weekend_prices)
+      if (!checked.ok) throw new ListingInputError(monthPriceMessage(checked.problem, checked.month, 'weekend'))
+      weekendMonths = checked.value
+      put('monthly_weekend_prices', JSON.stringify(weekendMonths), '::jsonb')
+    }
+    // The days belong to every weekend rate, flat or per-month, so they are only
+    // cleared once the last of them is gone. A client that predates the per-month
+    // rates clears the flat one with `weekend_days: null`; that must not refuse
+    // the save, or drop the days, while month rates are still using them.
+    const anyRate = anyWeekendRate(rate, weekendMonths)
+    if (patch.weekend_days === undefined || (patch.weekend_days === null && rate === null)) {
       // An omitted key keeps its current value — that is what a patch means here,
       // and it is what keeps an OLDER mobile build (which sends the rate alone)
       // from quietly stamping Fri+Sat over a weekend the host moved on the web.
       // The one exception is a rate being cleared: it takes its days with it, so
       // turning weekend pricing off leaves nothing behind to turn back on.
-      if (rate === null) put('weekend_days', null, '::int[]')
+      if (anyRate === null) put('weekend_days', null, '::int[]')
     } else {
       // Days the host actually chose. resolveWeekendSchedule refuses the two
       // sets that cannot mean what they say — the whole week (which leaves
       // price_per_night applying to no night at all) and none of it under a real
       // rate (a rate that could never be charged).
-      const schedule = resolveWeekendSchedule(rate, patch.weekend_days)
+      const schedule = resolveWeekendSchedule(anyRate, patch.weekend_days)
       if (!schedule.ok) throw new ListingInputError(weekendDaysMessage(schedule.problem))
       put('weekend_days', schedule.days, '::int[]')
     }
@@ -2915,6 +2943,8 @@ export interface CreateListingInput {
    *  is the one place that decides what that silence means. */
   weekendDays?: unknown
   monthlyPrices?: unknown
+  /** Weekend rate per month, "1".."12". */
+  monthlyWeekendPrices?: unknown
   /** "HH:MM"; absent → 14:00 / 12:00. See check-times-core.ts. */
   checkInTime?: unknown
   checkOutTime?: unknown
@@ -3027,7 +3057,14 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
   const weekendCheck = checkWeekendPrice(input.weekendPrice)
   if (!weekendCheck.ok) throw new ListingInputError(weekendPriceMessage(weekendCheck.problem))
   const weekendRate = weekendCheck.value === null ? null : Math.round(weekendCheck.value)
-  const weekendSchedule = resolveWeekendSchedule(weekendRate, input.weekendDays)
+  const weekendMonthsCheck = checkMonthlyPrices(input.monthlyWeekendPrices)
+  if (!weekendMonthsCheck.ok) {
+    throw new ListingInputError(monthPriceMessage(weekendMonthsCheck.problem, weekendMonthsCheck.month, 'weekend'))
+  }
+  const weekendSchedule = resolveWeekendSchedule(
+    anyWeekendRate(weekendRate, weekendMonthsCheck.value),
+    input.weekendDays
+  )
   if (!weekendSchedule.ok) throw new ListingInputError(weekendDaysMessage(weekendSchedule.problem))
   // …and the rung under it: the twelve optional per-month rates. A blank month
   // has no opinion and falls through to price_per_night, but a month the host
@@ -3044,8 +3081,9 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
        (host_id, title, description, location, country, price_per_night, currency,
         bedrooms, beds, bathrooms, max_guests, property_type, region, lat, lng, listing_code, is_published, amenities,
         cancellation_policy, approval_status, ownership_doc, weekly_discount, monthly_discount, weekend_price, monthly_prices,
-        resort_id, resort_name, weekend_days, check_in_time, check_out_time)
-     VALUES ($1,$2,$3,$4,$5,$6,'EGP',$7,$8,$9,$10,$11,$12,$13,$14,$15,false,$16,$17,'pending',$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27)
+        resort_id, resort_name, weekend_days, check_in_time, check_out_time,
+        monthly_weekend_prices)
+     VALUES ($1,$2,$3,$4,$5,$6,'EGP',$7,$8,$9,$10,$11,$12,$13,$14,$15,false,$16,$17,'pending',$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$26,$27,$28::jsonb)
      RETURNING id`,
     [
       hostUserId, title, input.description ?? null, input.location ?? null, input.country ?? null,
@@ -3057,6 +3095,7 @@ export async function createListing(hostUserId: string, input: CreateListingInpu
       weekendRate, JSON.stringify(monthsCheck.value),
       resort.resort_id, resort.resort_name, weekendSchedule.days,
       checkInTime, checkOutTime,
+      JSON.stringify(weekendMonthsCheck.value),
     ]
   )
   const id = rows[0].id as string
@@ -3240,23 +3279,17 @@ const HOST_DECIDE_SQL = `
  * Host confirms or rejects a PENDING booking for one of THEIR listings. Returns
  * null if not allowed (not their listing, or it is no longer pending).
  *
- * ACCEPTING is now a decision between rivals, not a rubber stamp. Since a pending
+ * ACCEPTING is a decision between rivals, not a rubber stamp. Since a pending
  * request holds no dates (see availability-core), several guests can be waiting on
- * the same nights, so confirming does two things the old one-request-per-window
- * world never had to:
+ * the same nights, so confirming RE-CHECKS availability under a lock on the listing
+ * row. The nights were free when the guest asked; between then and now the host may
+ * have accepted a rival or blocked the range on their own calendar. Throws
+ * BookingConflictError — a `409`, not a `500`: nothing is broken, the answer is just no.
  *
- *   1. It RE-CHECKS availability under a lock on the listing row. The nights were
- *      free when the guest asked; between then and now the host may have accepted a
- *      rival request or blocked the range on their own calendar. Throws
- *      BookingConflictError — a `409`, not a `500`: nothing is broken, the answer is
- *      just no.
- *   2. It DECLINES every other pending request overlapping the nights it just gave
- *      away. Leaving them would strand those guests on a request that can never be
- *      accepted, and would leave the host an inbox of rows that all look actionable.
- *      Each decline runs through this same function, so those guests get the
- *      ordinary "your request wasn't accepted" notification, push and email rather
- *      than silence — the same treatment a takedown gives them (see
- *      hostSetListingPublished).
+ * It does NOT decline the rivals. Accepted is not paid: they stay pending, and
+ * unacceptable, until the accepted guest's payment is confirmed
+ * (declineDisplacedRequests) or the host calls that reservation off
+ * (hostCancelAcceptedBooking) and picks someone else.
  */
 export async function setBookingStatus(
   bookingId: string,
@@ -3264,10 +3297,6 @@ export async function setBookingStatus(
   status: 'confirmed' | 'rejected'
 ): Promise<Booking | null> {
   if (!isUuid(bookingId) || !isUuid(hostUserId)) return null
-
-  // The window this acceptance is about, captured before the write so the sweep
-  // below knows which rivals it displaced. Only set on the confirm path.
-  let accepted: { listingId: string; checkIn: string; checkOut: string } | null = null
 
   if (status === 'confirmed') {
     const client = await pool.connect()
@@ -3291,21 +3320,23 @@ export async function setBookingStatus(
         await client.query('ROLLBACK')
         return null
       }
-      const { rowCount } = await client.query(
-        `SELECT 1 FROM bookings
-           WHERE listing_id = $1 AND id <> $2 AND ${holdsDatesSql('')}
-             AND check_in < $3 AND check_out > $4
+      const { rows: clashes } = await client.query(
+        `SELECT ${hostCanCancelSql('b')} AS cancellable FROM bookings b
+           WHERE b.listing_id = $1 AND b.id <> $2 AND ${holdsDatesSql('b')}
+             AND b.check_in < $3 AND b.check_out > $4
          UNION ALL
-         SELECT 1 FROM listing_blocked_dates
+         SELECT false AS cancellable FROM listing_blocked_dates
            WHERE listing_id = $1
-             AND start_date < $3 AND end_date > $4
-         LIMIT 1`,
+             AND start_date < $3 AND end_date > $4`,
         [req.listing_id, bookingId, req.check_out, req.check_in]
       )
-      if (rowCount && rowCount > 0) {
+      if (clashes.length > 0) {
         await client.query('ROLLBACK')
+        // Only point the host at cancelling when that would actually free the nights.
         throw new BookingConflictError(
-          'Those nights are already taken — another reservation or a block on your calendar covers them'
+          clashes.every((c: { cancellable: boolean }) => c.cancellable)
+            ? 'You already accepted another guest for these nights. Cancel that reservation first to accept this one.'
+            : 'Those nights are already taken — another reservation or a block on your calendar covers them'
         )
       }
       // Written INSIDE the same transaction as the check, under the same lock. A
@@ -3313,7 +3344,6 @@ export async function setBookingStatus(
       // was taken to close.
       await client.query(HOST_DECIDE_SQL, [bookingId, hostUserId, status, genReservationCode()])
       await client.query('COMMIT')
-      accepted = { listingId: req.listing_id, checkIn: req.check_in, checkOut: req.check_out }
     } catch (err) {
       try { await client.query('ROLLBACK') } catch { /* already rolled back */ }
       throw err
@@ -3383,31 +3413,110 @@ export async function setBookingStatus(
       }
     }
   }
+  return updated
+}
 
-  // The nights are spoken for now, so the rivals for them cannot be accepted by
-  // anyone, ever. Decline them rather than leaving guests waiting on an answer that
-  // can never come — and rather than leaving the host an inbox where every row still
-  // looks like a live choice. Each one goes through this same function, so those
-  // guests get the ordinary decline notification, push and email.
-  if (accepted && updated) {
-    const { rows: losers } = await pool.query(
-      `SELECT id::text AS id FROM bookings
-        WHERE listing_id = $1 AND id <> $2 AND status = 'pending'
-          AND check_in < $3 AND check_out > $4`,
-      [accepted.listingId, bookingId, accepted.checkOut, accepted.checkIn]
+/**
+ * Decline every pending request that overlaps a reservation which is now PAID.
+ * Called from each place a payment becomes confirmed: an admin accepting a transfer,
+ * an admin approving a dispute, and Flash reporting a successful checkout.
+ *
+ * Safe to call on any booking: it does nothing unless the booking both holds its
+ * dates and is paid, so a payment landing on a reservation the host has already
+ * called off leaves the waiting guests alone.
+ *
+ * Never throws. The payment is already committed, and a failed decline must not
+ * report it as failed. Each guest gets the ordinary decline notification, push and email.
+ */
+export async function declineDisplacedRequests(bookingId: string): Promise<number> {
+  let declined = 0
+  try {
+    const { rows } = await pool.query(
+      `SELECT r.id::text AS id, l.host_id::text AS host_id
+         FROM bookings w
+         JOIN listings l ON l.id = w.listing_id
+         JOIN bookings r ON r.listing_id = w.listing_id AND r.id <> w.id AND r.status = 'pending'
+                        AND r.check_in < w.check_out AND r.check_out > w.check_in
+        WHERE w.id = $1 AND ${holdsDatesSql('w')} AND w.payment_status = 'paid'`,
+      [bookingId]
     )
-    for (const l of losers as { id: string }[]) {
-      // Best-effort per request, exactly as the takedown sweep is: one guest's
-      // email bouncing must not leave the rest of them hanging on a request the
-      // host can no longer act on.
+    for (const r of rows as { id: string; host_id: string }[]) {
+      // Best-effort per request: one guest's email bouncing must not leave the rest
+      // waiting on a request that can never be accepted.
       try {
-        await setBookingStatus(l.id, hostUserId, 'rejected')
+        if (await setBookingStatus(r.id, r.host_id, 'rejected')) declined++
       } catch (err) {
-        console.error('confirm: failed to decline displaced request', l.id, err)
+        console.error('paid: failed to decline displaced request', r.id, err)
       }
     }
+  } catch (err) {
+    console.error('paid: failed to look up displaced requests', bookingId, err)
   }
-  return updated
+  return declined
+}
+
+/**
+ * The host calls off a reservation they accepted, which frees the nights so they can
+ * accept someone else. Returns null when it isn't theirs, isn't accepted, or the
+ * payment has been confirmed — all in the WHERE, so a payment confirmed at the same
+ * moment wins or loses cleanly on the row lock.
+ *
+ * Written as a cancellation owing 100%, whatever the listing's policy: the guest did
+ * nothing. Nothing is actually due while they are unpaid, but if a transfer already in
+ * flight is confirmed later, the row becomes a refund in /ops with no further step.
+ *
+ * Routes call host-cancel.ts, which also closes an open Flash checkout.
+ */
+export async function hostCancelAcceptedBooking(
+  bookingId: string,
+  hostUserId: string
+): Promise<Booking | null> {
+  if (!isUuid(bookingId) || !isUuid(hostUserId)) return null
+  const { rows } = await pool.query(
+    `WITH upd AS (
+       UPDATE bookings b SET
+         status = 'cancelled',
+         cancelled_at = now(),
+         cancelled_by = $2::text,
+         cancelled_by_role = 'host',
+         refund_percent = 100,
+         refund_amount = round((${sqlWithCommission('b.total_price', BOOKING_RATE_SQL)})::numeric, 2)
+        FROM listings own
+       WHERE b.id = $1 AND own.id = b.listing_id AND own.host_id = $2::uuid
+         AND ${hostCanCancelSql('b')}
+       RETURNING b.*
+     )
+     SELECT ${BOOKING_COLS} FROM upd b JOIN listings l ON l.id = b.listing_id`,
+    [bookingId, hostUserId]
+  )
+  const booking = (rows[0] as Booking) ?? null
+  if (!booking) return null
+  await createNotification(booking.user_id, {
+    type: 'booking_cancelled',
+    title: 'Reservation cancelled by the host',
+    body: `Your stay at ${booking.title} was cancelled. Please don't send a payment for it.`,
+    link: `/reservation/${booking.id}`,
+  })
+  await sendPush(booking.user_id, {
+    title: 'Reservation cancelled',
+    body: `The host cancelled your stay at ${booking.title}`,
+    link: `/reservation/${booking.id}`,
+  })
+  const guestEmail = await userEmail(booking.user_id)
+  if (guestEmail) {
+    await sendNotificationEmail(
+      guestEmail,
+      'Your reservation was cancelled — Quick In',
+      'The host cancelled your reservation',
+      [
+        `Your reservation at <strong>${booking.title}</strong> was cancelled by the host.`,
+        `Dates: ${booking.check_in} → ${booking.check_out}.`,
+        'Please don’t send a payment for this stay. If you already did, we will refund it in full once we confirm the transfer.',
+      ],
+      { label: 'Explore stays', url: `${WEB_URL}/explore` }
+    )
+  }
+  return booking
 }
 
 /** A booking as the HOST sees it: the shared projection plus the two host-only
@@ -3436,7 +3545,9 @@ export async function getHostBookings(hostUserId: string): Promise<HostBookingRo
             gu.full_name AS guest_name,
             -- The guest's number, released to the host only once the booking is
             -- confirmed (see host-contact-core). NULL on pending/rejected/cancelled.
-            CASE WHEN ${GUEST_PHONE_VISIBLE_SQL} THEN NULLIF(gu.phone, '') END AS guest_phone
+            CASE WHEN ${GUEST_PHONE_VISIBLE_SQL} THEN NULLIF(gu.phone, '') END AS guest_phone,
+            ${acceptBlockedSql('b')} AS accept_blocked,
+            ${hostCanCancelSql('b')} AS host_can_cancel
        FROM bookings b
        JOIN listings l ON l.id = b.listing_id
        LEFT JOIN users gu ON gu.id = b.user_id
@@ -3706,6 +3817,7 @@ export interface DisputeRow {
   dispute_note: string | null
   submitted_at: string | null
   disputed_at: string | null
+  booking_status: string
 }
 
 /** All open payment disputes (latest proof still 'disputed'), for the admin queue. */
@@ -3717,6 +3829,7 @@ export async function adminListDisputes(): Promise<DisputeRow[]> {
             (SELECT email     FROM users u WHERE u.id = b.user_id) AS guest_email,
             l.host_id, b.total_price::float8 AS total_price,
             pp.method, pp.reject_reason, pp.dispute_note,
+            b.status AS booking_status,
             to_char(pp.submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS submitted_at,
             to_char(pp.disputed_at AT TIME ZONE 'UTC',  'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS disputed_at
        FROM payment_proofs pp
@@ -3727,6 +3840,14 @@ export async function adminListDisputes(): Promise<DisputeRow[]> {
       ORDER BY pp.disputed_at DESC NULLS LAST`
   )
   return rows as DisputeRow[]
+}
+
+/** What a guest is told when their money is confirmed on a stay already called off. */
+export function paidAfterCancelBody(title: string | null, refundPercent: number | null | undefined): string {
+  const stay = title ?? 'your stay'
+  return Number(refundPercent) > 0
+    ? `We received your payment for ${stay}, but the reservation was cancelled. Your refund is on its way.`
+    : `We received your payment for ${stay}. The reservation was already cancelled.`
 }
 
 /** Admin resolves a dispute. Approve → confirm + mark paid; Uphold → keep rejected.
@@ -3742,7 +3863,10 @@ export async function adminResolveDispute(
   const { rows } = await pool.query(
     `WITH upd AS (
        UPDATE bookings b SET
-         status = CASE WHEN $2 THEN 'confirmed' ELSE 'rejected' END,
+         -- A cancelled stay stays cancelled: its nights may belong to someone else by
+         -- now. Approving still marks it paid, which puts it in the refunds queue.
+         status = CASE WHEN b.status = 'cancelled' THEN b.status
+                       WHEN $2 THEN 'confirmed' ELSE 'rejected' END,
          payment_status = CASE WHEN $2 THEN 'paid' ELSE 'rejected' END,
          paid_at = CASE WHEN $2 THEN COALESCE(b.paid_at, now()) ELSE b.paid_at END,
          -- Upholding the guest ("I did pay") confirms the stay → issue the code.
@@ -3763,26 +3887,30 @@ export async function adminResolveDispute(
       WHERE id = (SELECT id FROM payment_proofs WHERE booking_id = $1 ORDER BY submitted_at DESC LIMIT 1)`,
     [bookingId, approve, String(adminId).slice(0, 64), note ? String(note).slice(0, 500) : null]
   )
+  const cancelled = booking.status === 'cancelled'
   await createNotification(booking.user_id, {
     type: approve ? 'payment_approved' : 'payment_rejected',
     title: approve ? 'Payment confirmed' : 'Payment dispute closed',
     body: approve
-      ? `Your stay at ${booking.title} is confirmed`
+      ? (cancelled ? paidAfterCancelBody(booking.title, booking.refund_percent) : `Your stay at ${booking.title} is confirmed`)
       : `${booking.title}: the transfer could not be verified`,
     link: `/reservation/${booking.id}`,
   })
   await sendPush(booking.user_id, {
-    title: approve ? 'Booking confirmed 🎉' : 'Payment update',
+    title: approve && !cancelled ? 'Booking confirmed 🎉' : 'Payment update',
     body: booking.title,
     link: `/reservation/${booking.id}`,
   })
-  if (approve && booking.host_id) {
-    await createNotification(booking.host_id, {
-      type: 'booking_paid',
-      title: 'Booking paid',
-      body: `${booking.title} — payment confirmed by admin`,
-      link: '/host',
-    })
+  if (approve && !cancelled) {
+    if (booking.host_id) {
+      await createNotification(booking.host_id, {
+        type: 'booking_paid',
+        title: 'Booking paid',
+        body: `${booking.title} — payment confirmed by admin`,
+        link: '/host',
+      })
+    }
+    await declineDisplacedRequests(booking.id)
   }
   return booking
 }
@@ -5021,7 +5149,10 @@ export async function adminListPendingProofs(): Promise<PendingProofRow[]> {
             pp.method,
             to_char(pp.submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS submitted_at,
             to_char(b.check_in, 'YYYY-MM-DD') AS check_in,
-            to_char(b.check_out, 'YYYY-MM-DD') AS check_out
+            to_char(b.check_out, 'YYYY-MM-DD') AS check_out,
+            -- A host may cancel while the transfer is under review; accepting it
+            -- then means a refund, and the reviewer has to see that first.
+            b.status AS booking_status
        FROM payment_proofs pp
        JOIN bookings b ON b.id = pp.booking_id
        JOIN listings l ON l.id = b.listing_id
@@ -5413,12 +5544,16 @@ export async function adminReviewProof(
     const row = rows[0] as { user_id: string; title: string | null } | undefined
     if (!row) { await client.query('ROLLBACK'); return null }
 
-    await client.query(
+    // Status read back from the write itself: the host may have called the stay off
+    // while this screenshot was waiting.
+    const { rows: after } = await client.query(
       `UPDATE bookings SET payment_status = $2,
               paid_at = CASE WHEN $3 THEN COALESCE(paid_at, now()) ELSE paid_at END
-        WHERE id = $1`,
+        WHERE id = $1
+        RETURNING status, refund_percent`,
       [bookingId, out.paymentState, out.markPaid],
     )
+    const cancelled = after[0]?.status === 'cancelled'
     // Only the latest proof — an older superseded one keeps its own history.
     await client.query(
       `UPDATE payment_proofs SET status = $2, reviewed_by = $3, reviewed_at = now(),
@@ -5432,12 +5567,17 @@ export async function adminReviewProof(
       type: 'payment',
       title: action === 'accept' ? 'Payment confirmed' : 'We could not confirm your transfer',
       body: action === 'accept'
-        ? `Your booking for ${row.title ?? 'your stay'} is fully confirmed.`
-        : (reason
-            ? `${row.title ?? 'Your stay'} — ${reason}. You can upload another screenshot.`
-            : `${row.title ?? 'Your stay'} — please upload a clearer screenshot of the transfer.`),
+        ? (cancelled
+            ? paidAfterCancelBody(row.title, after[0]?.refund_percent)
+            : `Your booking for ${row.title ?? 'your stay'} is fully confirmed.`)
+        : cancelled
+          ? `${row.title ?? 'Your stay'} — ${reason ?? 'the transfer could not be verified'}. The reservation was cancelled, so there is nothing more to pay.`
+          : (reason
+              ? `${row.title ?? 'Your stay'} — ${reason}. You can upload another screenshot.`
+              : `${row.title ?? 'Your stay'} — please upload a clearer screenshot of the transfer.`),
       link: '/reservations',
     })
+    if (action === 'accept') await declineDisplacedRequests(bookingId)
     return { guestId: row.user_id, title: row.title }
   } catch (e) {
     await client.query('ROLLBACK')
@@ -6858,6 +6998,8 @@ export interface PendingProofRow {
   submitted_at: string
   check_in: string
   check_out: string
+  /** 'cancelled' when the stay was called off while the transfer was under review. */
+  booking_status: string
 }
 
 const STAFF_SELECT = `

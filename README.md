@@ -265,7 +265,7 @@ remembering to convert:
 | | `price_per_night` / `total_price` | Extra fields |
 | --- | --- | --- |
 | `LISTING_COLS`, `BOOKING_COLS` (guest) | commission-inclusive | — (the raw price is never sent to a guest) |
-| `LISTING_COLS_HOST` | the host's raw price | `guest_price_per_night`, `guest_weekend_price`, `guest_monthly_prices` |
+| `LISTING_COLS_HOST` | the host's raw price | `guest_price_per_night`, `guest_weekend_price`, `guest_monthly_prices`, `guest_monthly_weekend_prices` |
 | `getHostBookings` | commission-inclusive | `host_payout` — the raw amount owed |
 
 The host projection returns the **raw** price on purpose: the edit form loads that
@@ -919,7 +919,7 @@ say so, one day at a time.
 The rule is a ladder, and the calendar sits on top of it:
 
 ```
-listing_date_prices  →  weekend_price (on the listing's weekend_days)  →  monthly_prices[month]  →  price_per_night
+listing_date_prices  →  monthly_weekend_prices[month]  →  weekend_price (both on the listing's weekend_days)  →  monthly_prices[month]  →  price_per_night
 ```
 
 A day the host pinned beats every seasonal rule. That is the whole point: "this Thursday
@@ -2576,33 +2576,47 @@ still hid a listing from dated search and greyed out its calendar:
 
 ### Accepting is a decision between rivals
 
-Because several requests can be waiting on one window, `setBookingStatus` does two things
-on the **confirm** path that it never had to before:
+Accepted is not paid, so accepting one guest does not turn the others away:
 
-1. **It re-checks availability under a lock on the listing row**, inside the same
-   transaction as the write. The nights were free when the guest asked; the host may since
-   have accepted a rival or blocked the range on their own calendar. It throws
-   `BookingConflictError`, and `PATCH /api/local/bookings/:id` answers **`409`** with the
-   message — nothing is broken, the answer is just no. The lock is taken on the *listing*,
-   not the booking: the contended thing is the calendar, so two clicks on two different
-   requests for the same nights have to serialise against each other.
-2. **It declines every other pending request overlapping the nights it just gave away.**
-   Leaving them would strand those guests on a request that can never be accepted and leave
-   the host an inbox where every row still looks actionable. Each decline runs through the
-   same `setBookingStatus`, so those guests get the ordinary "your request wasn't accepted"
-   notification, push and email — the same treatment the takedown sweep gives them (see
-   *A host removes a listing by hiding it*).
+| Step | The accepted booking | The other pending requests for those nights |
+|---|---|---|
+| Host accepts A | `confirmed`, holds the dates | Stay `pending`. The host cannot accept them (`409`) and those guests are told nothing |
+| A's payment is confirmed | paid | **Declined**, with the ordinary notification, push and email |
+| Host cancels A before that | `cancelled`, dates released | Still `pending`, and the host can accept one |
+
+There is no payment deadline: an accepted guest who never pays keeps the dates until the
+host cancels them. New guests cannot request those nights meanwhile.
+
+- **Accepting re-checks availability** under a lock on the *listing* row, in the same
+  transaction as the write, and throws `BookingConflictError` (`409`) when another accepted
+  stay or a host block covers the nights. The lock is on the listing because the contended
+  thing is the calendar: two clicks on two different requests have to serialise.
+- **`declineDisplacedRequests` runs wherever a payment becomes confirmed**: an admin
+  accepting a transfer, an admin approving a dispute, and Flash reporting a success. A new
+  way to pay has to call it too. It does nothing unless the booking holds its dates and is
+  paid, and it never throws, because the payment is already committed by then.
+- **Cancelling an accepted guest** is `PATCH /api/local/bookings/:id {status:"cancel"}`
+  (`host-cancel.ts`). Allowed until the payment is *confirmed*, so an uploaded screenshot
+  does not lock it; after that it answers `409 {code:"already_paid"}`. It asks Flash about
+  an open checkout first, and closes the link afterwards.
+- **A transfer confirmed after the host cancelled becomes a refund.** The cancellation is
+  written owing 100%, whatever the listing's policy, so the row enters the `/ops` refunds
+  queue by itself. The payments queues carry `booking_status` so the reviewer sees it was
+  cancelled. Approving a dispute on such a stay no longer revives it.
+- `GET /api/local/host/bookings` carries `accept_blocked` and `host_can_cancel`. All three
+  clients gate their buttons on these and never re-derive them.
+- The unanswered-request sweep skips requests with `accept_blocked`: the host cannot answer.
 
 Note what is **not** covered: `adminSetBookingStatus` is a deliberate staff override and
 still writes any status without a clash check.
 
 Covered by `test/unit/availability-core.test.mjs` for the rule itself, and end to end —
-rival requests, the calendar, dated search, the sweep, the `409` and the same-day turnover
-— by `scripts/_verify-pending-does-not-hold.mjs`, which needs a database:
+rival requests, the calendar, dated search, the `409`, the same-day turnover, the host's
+cancel, and the sweep through all three payment paths — by `scripts/_verify-pending-does-not-hold.mjs`, which needs a database:
 
 ```bash
 DATABASE_URL='postgresql://localhost:5432/quickin_local' \
-  node --import ./scripts/_ts-resolve-hook.mjs scripts/_verify-pending-does-not-hold.mjs
+  node --experimental-transform-types --import ./scripts/_ts-resolve-hook.mjs scripts/_verify-pending-does-not-hold.mjs
 ```
 
 ## /ops — the staff console

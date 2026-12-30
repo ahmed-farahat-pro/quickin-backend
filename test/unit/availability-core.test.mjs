@@ -14,7 +14,14 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  DATE_HOLDING_STATUSES, holdsDates, holdsDatesSql, rangesOverlap, BookingConflictError,
+  DATE_HOLDING_STATUSES,
+  holdsDates,
+  holdsDatesSql,
+  rangesOverlap,
+  BookingConflictError,
+  acceptBlockedSql,
+  hostCanCancel,
+  hostCanCancelSql,
 } from '../../src/lib/local/availability-core.ts'
 
 describe('holdsDates', () => {
@@ -119,6 +126,43 @@ describe('rangesOverlap', () => {
     assert.equal(rangesOverlap('2026-08-28', '2026-09-02', '2026-09-01', '2026-09-03'), true)
     assert.equal(rangesOverlap('2026-12-30', '2027-01-02', '2027-01-01', '2027-01-05'), true)
     assert.equal(rangesOverlap('2026-12-30', '2027-01-01', '2027-01-01', '2027-01-05'), false)
+  })
+})
+
+describe('hostCanCancel — a host may call off an accepted stay until it is paid', () => {
+  test('accepted and unpaid, whatever the transfer is up to', () => {
+    for (const payment_status of [null, 'unpaid', 'submitted', 'rejected', 'disputed', 'failed']) {
+      assert.equal(hostCanCancel({ status: 'confirmed', payment_status }), true, String(payment_status))
+    }
+  })
+
+  test('never once money was confirmed', () => {
+    for (const payment_status of ['paid', 'refunded', 'voided']) {
+      assert.equal(hostCanCancel({ status: 'confirmed', payment_status }), false, payment_status)
+    }
+    assert.equal(hostCanCancel({ status: 'confirmed', payment_status: 'unpaid', paid_at: '2026-01-01' }), false)
+  })
+
+  test('only an accepted stay — a pending one is declined, the rest are over', () => {
+    for (const status of ['pending', 'completed', 'rejected', 'cancelled', null]) {
+      assert.equal(hostCanCancel({ status, payment_status: 'unpaid' }), false, String(status))
+    }
+  })
+
+  test('the SQL twin names the same states', () => {
+    const sql = hostCanCancelSql('bk')
+    for (const part of ["bk.status = 'confirmed'", 'bk.paid_at IS NULL', "'paid'", "'refunded'", "'voided'"]) {
+      assert.ok(sql.includes(part), part)
+    }
+  })
+})
+
+describe('acceptBlockedSql', () => {
+  test('only blocks a pending request, and only behind a stay that holds its dates', () => {
+    const sql = acceptBlockedSql('bk')
+    assert.ok(sql.includes("bk.status = 'pending'"))
+    assert.ok(sql.includes(holdsDatesSql('held')))
+    assert.ok(sql.includes('held.id <> bk.id'))
   })
 })
 

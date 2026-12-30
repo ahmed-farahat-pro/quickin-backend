@@ -2,6 +2,7 @@ import { pool } from './pool'
 import { createNotification } from './notifications'
 import { sendPush } from './push'
 import { sendNotificationEmail } from './mailer'
+import { acceptBlockedSql } from './availability-core'
 import {
   cairoDate,
   closureFor,
@@ -80,6 +81,8 @@ export async function runHostResponseSweep(now: Date = new Date()): Promise<Swee
       WHERE b.status = 'pending'
         AND b.created_at <= $1
         AND b.check_in >= $2::date
+        -- Waiting on another guest's payment, not on the host.
+        AND NOT ${acceptBlockedSql('b')}
      ON CONFLICT (booking_id) DO UPDATE
         SET last_flagged_at = now(),
             status = CASE WHEN host_response_alerts.status = 'resolved' THEN 'open'

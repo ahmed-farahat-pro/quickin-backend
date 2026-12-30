@@ -282,6 +282,24 @@ describe('resolveNightPrice — the ladder', () => {
     assert.deepEqual(resolveNightPrice('2026-08-21', rules), { date: '2026-08-21', price: 3800, source: 'weekend' })
   })
 
+  test("a month's own weekend rate beats the flat weekend rate, on weekend nights only", () => {
+    const r = { ...rules, datePrices: null, monthlyWeekendPrices: { 8: 6000 } }
+    assert.deepEqual(resolveNightPrice('2026-08-21', r), { date: '2026-08-21', price: 6000, source: 'weekend' })
+    assert.equal(resolveNightPrice('2026-08-19', r).price, 3200) // Wednesday: the month rate
+    assert.equal(resolveNightPrice('2026-09-04', r).price, 3800) // Friday in a month without one
+  })
+
+  test("a month's weekend rate works with no flat weekend rate at all", () => {
+    const r = { basePrice: BASE, monthlyPrices: { 8: 3200 }, monthlyWeekendPrices: { 8: 6000 } }
+    assert.equal(resolveNightPrice('2026-08-21', r).price, 6000)
+    assert.deepEqual(resolveNightPrice('2026-09-04', r), { date: '2026-09-04', price: BASE, source: 'base' })
+  })
+
+  test("a junk month weekend rate falls through to the flat one", () => {
+    const r = { basePrice: BASE, weekendPrice: 3800, monthlyWeekendPrices: { 8: 0 } }
+    assert.equal(resolveNightPrice('2026-08-21', r).price, 3800)
+  })
+
   test('the month rate beats the base', () => {
     assert.deepEqual(resolveNightPrice('2026-08-19', rules), { date: '2026-08-19', price: 3200, source: 'monthly' })
   })
@@ -440,7 +458,8 @@ describe('SQL builders — which nights are the weekend', () => {
     const sql = weekendNightSql('d')
     // Without the rate check, a listing with no weekend price would label every
     // Friday 'weekend' while being charged the base rate.
-    assert.match(sql, /l\.weekend_price IS NOT NULL/)
+    assert.match(sql, /l\.monthly_weekend_prices/)
+    assert.match(sql, /l\.weekend_price\) IS NOT NULL/)
     assert.match(sql, /EXTRACT\(DOW FROM \(d\)\)::int = ANY\(/)
   })
 

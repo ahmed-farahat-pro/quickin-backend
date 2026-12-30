@@ -2,11 +2,14 @@ import { NextResponse } from 'next/server'
 import { getBookingById, setBookingStatus, setBookingNotes } from '@/lib/local/db'
 import { BookingConflictError } from '@/lib/local/availability-core'
 import { getUserFromRequest } from '@/lib/local/auth'
+import { cancelAcceptedBookingAsHost, HostCancelPaidError } from '@/lib/local/host-cancel'
 
 // Single reservation.
 //   GET   /api/local/bookings/:id           → details (booking owner OR the listing's host)
 //   PATCH /api/local/bookings/:id {status}  → host confirms/rejects a pending booking
 //      status: "confirm" | "reject" (or "confirmed" | "rejected")
+//   PATCH /api/local/bookings/:id {status:"cancel"} → host calls off a booking they
+//      accepted, any time before its payment is confirmed (409 `already_paid` after)
 export const dynamic = 'force-dynamic'
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -58,9 +61,19 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     }
 
     const action = String(body.status ?? body.action ?? '')
+    if (/^cancel/i.test(action)) {
+      const cancelled = await cancelAcceptedBookingAsHost(id, user.id)
+      if (!cancelled) {
+        return NextResponse.json(
+          { error: 'Not allowed — you must be the host of this listing and the booking must be accepted.' },
+          { status: 403, headers: CORS }
+        )
+      }
+      return NextResponse.json(cancelled, { headers: CORS })
+    }
     const status = /^confirm/i.test(action) ? 'confirmed' : /^reject/i.test(action) ? 'rejected' : null
     if (!status) {
-      return NextResponse.json({ error: 'status must be "confirm" or "reject"' }, { status: 400, headers: CORS })
+      return NextResponse.json({ error: 'status must be "confirm", "reject" or "cancel"' }, { status: 400, headers: CORS })
     }
     const updated = await setBookingStatus(id, user.id, status)
     if (!updated) {
@@ -71,6 +84,9 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     }
     return NextResponse.json(updated, { headers: CORS })
   } catch (err) {
+    if (err instanceof HostCancelPaidError) {
+      return NextResponse.json({ error: err.message, code: 'already_paid' }, { status: 409, headers: CORS })
+    }
     // Two guests may hold pending requests for the same nights, so accepting one can
     // legitimately fail: the host already gave those nights away, or blocked them.
     // That is a 409 with a message worth showing — not a 500.

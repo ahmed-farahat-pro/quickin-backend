@@ -22,6 +22,7 @@ import {
   MONTHS_IN_YEAR,
   checkMonthlyPrices,
   monthPriceMessage,
+  anyWeekendRate,
   checkStayDiscount,
   stayDiscountsInvert,
 } from '../../src/lib/local/listing-pricing-core.ts'
@@ -521,5 +522,25 @@ describe('stayDiscountsInvert — said, never refused', () => {
     assert.equal(stayDiscountsInvert(0, 0), false)
     assert.equal(stayDiscountsInvert(20, 0), false)
     assert.equal(stayDiscountsInvert(0, 20), false)
+  })
+})
+
+describe('per-month weekend rates', () => {
+  test('anyWeekendRate finds a rate in either place, or none', () => {
+    assert.equal(anyWeekendRate(1500, {}), 1500)
+    assert.equal(anyWeekendRate(null, { 8: 6000 }), 6000)
+    assert.equal(anyWeekendRate(null, {}), null)
+    assert.equal(anyWeekendRate(undefined, undefined), null)
+  })
+
+  test('a month weekend rate alone still needs a day to be charged on', () => {
+    const rate = anyWeekendRate(null, { 8: 6000 })
+    assert.deepEqual(resolveWeekendSchedule(rate, []), { ok: false, problem: 'noDaysChosen' })
+    assert.deepEqual(resolveWeekendSchedule(rate, [4, 5]), { ok: true, days: [4, 5] })
+  })
+
+  test('the refusal says it is the WEEKEND rate of that month', () => {
+    assert.equal(monthPriceMessage('notPositive', 8, 'weekend'), 'August weekend price must be greater than 0')
+    assert.equal(monthPriceMessage('notPositive', 8), 'August price must be greater than 0')
   })
 })

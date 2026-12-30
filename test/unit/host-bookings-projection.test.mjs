@@ -58,6 +58,11 @@ describe('getHostBookings projection', () => {
     assert.match(sql, /AS host_payout/)
   })
 
+  test('selects the two decision flags the three clients gate their buttons on', () => {
+    assert.match(sql, /AS accept_blocked/)
+    assert.match(sql, /AS host_can_cancel/)
+  })
+
   test('is scoped to the signed-in host, never to a listing id from the caller', () => {
     assert.match(sql, /l\.host_id = \$1/)
   })

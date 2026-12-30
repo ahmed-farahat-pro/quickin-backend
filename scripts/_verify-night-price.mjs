@@ -19,6 +19,8 @@ const listings = [
   { base: 1000, weekend: 1500,  wdays: [0,1],   monthly: {} },              // Sun/Mon weekend
   { base: 1000, weekend: null,  wdays: null,    monthly: {9:2000,12:3000} },// monthly rung only
   { base: 1000, weekend: 1500,  wdays: [5,6],   monthly: {9:2000} },        // weekend beats monthly
+  { base: 1000, weekend: 1500,  wdays: [5,6],   monthly: {9:2000}, mweekend: {9:2600} }, // month weekend beats flat weekend
+  { base: 1000, weekend: null,  wdays: null,    monthly: {9:2000}, mweekend: {9:2600} }, // month weekend with no flat rate
 ]
 let bad = 0, n = 0
 for (const L of listings) {
@@ -26,13 +28,15 @@ for (const L of listings) {
     const { rows } = await pool.query(
       `SELECT (${perNightSeasonalSql('$1::date', 'l')})::float8 AS price
          FROM (SELECT $2::numeric AS price_per_night, $3::numeric AS weekend_price,
-                      $4::int[] AS weekend_days, $5::jsonb AS monthly_prices) l`,
-      [d, L.base, L.weekend, L.wdays, JSON.stringify(L.monthly)]
+                      $4::int[] AS weekend_days, $5::jsonb AS monthly_prices,
+                      $6::jsonb AS monthly_weekend_prices) l`,
+      [d, L.base, L.weekend, L.wdays, JSON.stringify(L.monthly), JSON.stringify(L.mweekend ?? {})]
     )
     const sql = Number(rows[0].price)
     const ts = resolveNightPrice(d, {
       datePrices: {}, weekendPrice: L.weekend, weekendDays: L.wdays,
       monthlyPrices: Object.fromEntries(Object.entries(L.monthly).map(([k,v])=>[String(k),v])),
+      monthlyWeekendPrices: L.mweekend ?? {},
       basePrice: L.base,
     }).price
     n++
