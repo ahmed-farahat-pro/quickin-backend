@@ -42,6 +42,21 @@ export function holdsDatesSql(alias = 'b'): string {
 }
 
 /**
+ * SQL: every span a listing is closed for without a QuickIn booking — ranges the host
+ * blocked, plus nights imported from calendars they connected (ical.ts). Use it as a
+ * table, `FROM ${CLOSED_SPANS_SQL} bd`, wherever the question is "can this night be
+ * sold?". Only code that EDITS the host's own blocks reads listing_blocked_dates.
+ *
+ * `external` is true for an imported night, which the host cannot open from here.
+ */
+export const CLOSED_SPANS_SQL = `(
+  SELECT id::text AS id, listing_id, start_date, end_date, note, false AS external
+    FROM listing_blocked_dates
+  UNION ALL
+  SELECT 'ical-' || md5(concat_ws('|', feed_id, uid, start_date, end_date)) AS id, listing_id, start_date, end_date, NULL::text AS note, true AS external
+    FROM listing_external_blocks)`
+
+/**
  * SQL: is this pending request unacceptable right now because the host has already
  * accepted someone else for overlapping nights? Drives `accept_blocked` on the host
  * inbox and keeps the unanswered-request sweep from chasing a host who cannot answer.

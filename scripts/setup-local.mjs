@@ -90,6 +90,7 @@ const MIGRATIONS = [
   'migrate-flash.mjs',
   'migrate-host-response-alerts.mjs',
   'migrate-check-times.mjs',
+  'migrate-ical.mjs',
 ]
 
 const pool = new pg.Pool({ connectionString: url, ssl: isLocal ? false : { rejectUnauthorized: false } })

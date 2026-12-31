@@ -27,6 +27,10 @@ npm run dev        # API at http://localhost:4000
 | PATCH | `/api/local/listings/[id]` | The host edits their listing. Carries the same **`pin_warning`** field, for the same reason — a pin can be dragged into the wrong country from the editor too. Accepts `check_in_time` / `check_out_time` (`"HH:MM"`, 00:00–23:59; omitted = unchanged, invalid = **400**). Like every listing edit they re-queue the listing for review |
 | GET  | `/api/local/listings/[id]/calendar` | The listing's day-by-day calendar, `?start=&end=` (**inclusive** of both ends, ≤400 days; defaults to today → +92d). `{ listing_id, currency, commission_rate, base_price, start, end, days[] }` where each day is `{ date, price, source, status }`. `source` is which rung priced the night — `custom` \| `weekend` \| `monthly` \| `base`; `status` is `available` \| `blocked` \| `booked`. **Public, but money-aware:** the listing's host gets their RAW rates plus a `guest_price` companion and the block `note`; everyone else gets only the commission-inclusive figure |
 | PUT  | `/api/local/listings/[id]/calendar` | The host prices or opens/closes a set of days: `{ dates: ["YYYY-MM-DD" \| {start,end}], price?, blocked?, note? }` → `{ updated, skipped, calendar }`. `price: <n>` pins that nightly rate, `price: null` **resets** those days to the listing's normal pricing (deletes the rows), and omitting `price` leaves prices alone; `blocked: true/false` closes or opens them. Days held by a reservation come back in **`skipped`** rather than failing the request. 401 unsigned, 403 not the host, 400 on a bad date or price |
+| GET  | `/api/local/listings/[id]/ical` | Calendar sync settings, the listing's host only → `{ export_url, feeds: [{ id, name, site, last_synced_at, last_error, blocks }] }`. `site` is a host name; the full imported link is never returned. 401 unsigned, 404 not theirs. See [Calendar sync (iCal)](#calendar-sync-ical) |
+| POST | `/api/local/listings/[id]/ical` | `{ action: 'add', url, name? }` connects a calendar (read before it is saved), `{ action: 'sync' }` refreshes them all, `{ action: 'reset' }` replaces the export link. Answers with the settings. A refusal is **400 `{ error, code }`**: `bad_url` \| `unreachable` \| `timeout` \| `too_large` \| `not_calendar` \| `duplicate` \| `too_many` |
+| DELETE | `/api/local/listings/[id]/ical?feedId=` | Disconnects a calendar and reopens the nights only it was closing |
+| GET  | `/api/ical/[token].ics` | The export other sites import: accepted bookings and host blocks as `text/calendar`. Public, the token is the credential; dates only |
 | GET  | `/api/local/profile` | The signed-in user's own profile → `{ id, email, full_name, role, age, id_document, phone, bio, avatar_url, country, … }`. **The user's own `phone` is only ever returned here.** `phone_required` is `true` for hosts — the field must not be shown as optional to them. The one place a *host's* number reaches anyone else is `host_phone` on a paid booking (see *The host's number waits for the money too*) |
 | PATCH | `/api/local/profile` | **The one door that writes these columns** — the web account page, iOS and Android all save through it. Any subset of `{ full_name, age, phone, bio, avatar_url, country }`; `fullName` / `avatarUrl` / `Age` are accepted as aliases. **A field you don't send is left alone; a field you send as `null` or `''` is CLEARED** — that is how "remove my photo" works, and see *Absent is not the same as cleared*. `id_document` is read-only (400 `{code:'id_change_required'}` on an attempt to change it); refusals name the input as `field` so a form can put the reason under it. **A host may change their phone but not clear it** → `400 {field:'phone', code:'phone_required'}` |
 | GET  | `/api/local/profile/id-change` | The signed-in user's ID number and the state of any request to change it → `{ current, request, can_request, available }`. The request half **degrades**: if `id_change_requests` has not been migrated onto this database the read still answers with the number on file, `request: null` and `available: false`, rather than taking the Edit Profile row down with it |
@@ -92,6 +96,7 @@ npm run dev        # API at http://localhost:4000
 | POST | `/api/local/admin/notify` | Send a notification (`notify` module). `{title, body?, link?, push?=true, email?=false}` plus either `user_ids: uuid[]` (1–200 hand-picked users; wins over audience) or `audience: all\|guests\|hosts`. In-app row + FCM push + optional email per recipient; suspended/removed accounts skipped. Returns `{recipients, emailed, with_device, skipped}`. `400` on bad input. Audited as `broadcast_sent`. See [Admin notifications](#admin-notifications) |
 | GET  | `/api/local/admin/notify/recipients` | `?q=` (2+ chars) — up to 20 active users matching name/email/phone/id, each with `device_count` (registered push devices). `notify` module. Powers the /ops Notifications picker |
 | GET  | `/api/cron/host-response-alerts` | The nightly sweep (01:00 UTC = 03:00 Cairo in winter, 04:00 in summer). Opens/refreshes alerts, closes answered or past-check-in ones, reminds each host once per night. `Authorization: Bearer <CRON_SECRET>` when that is set. Returns `{today, resolved, expired, opened, stale, nudged}` |
+| GET  | `/api/cron/ical-sync` | Refreshes connected calendars, oldest first, for up to 45s. Daily at 02:00 UTC. `Authorization: Bearer <CRON_SECRET>` when that is set. Returns `{synced, failed, remaining}` |
 
 All responses send `Access-Control-Allow-Origin: *`. Every POST route answers a CORS
 preflight (`OPTIONS` → `204`) so browsers can call the API cross-origin.
@@ -1310,6 +1315,7 @@ flag to clear; the state is derived on each read. No migration.
 | `FLASH_HMAC_SECRET` | for Flash | Verifies webhook signatures. Without it Flash counts as **unconfigured** — an automatic method we can't authenticate isn't offered. |
 | `FLASH_BASE_URL` | optional | Defaults to production `https://beta-api.useflash.app`. Staging is `https://stg-api.useflash.app`. **All four credentials above must be set** or Flash stays out of `available_methods` whatever the admin toggle says. |
 | `CRON_SECRET` | yes (prod) | Bearer secret Vercel sends to `/api/cron/*`. **Opt-in guard**: unset, the cron routes are open to anyone — and `host-response-alerts` sends hosts reminders, so set it in production. |
+| `PUBLIC_API_URL` | optional | Origin used in calendar export links, e.g. `https://quickin-backend.vercel.app`. Unset, production uses Vercel's `VERCEL_PROJECT_PRODUCTION_URL` and everything else the request's own origin. Hosts paste these links into other sites, so set it if the API ever moves to a custom domain. |
 | `BLOB_READ_WRITE_TOKEN` | optional | Vercel Blob store for listing photos. Injected automatically when a Blob store is linked to the project; locally via `vercel env pull`. **Unset is a supported state** — photos then keep being stored inline as data URLs, exactly as they were before. See [Listing photos live in Blob, not in the database](#listing-photos-live-in-blob-not-in-the-database). |
 
 ## Run the whole stack locally
@@ -2619,6 +2625,42 @@ DATABASE_URL='postgresql://localhost:5432/quickin_local' \
   node --experimental-transform-types --import ./scripts/_ts-resolve-hook.mjs scripts/_verify-pending-does-not-hold.mjs
 ```
 
+## Calendar sync (iCal)
+
+A host who also lists on Airbnb, Booking.com or Vrbo connects the calendars both ways: our
+export link goes into the other site, and theirs is pasted here. iCal carries **dates only**
+— no prices, guests or messages.
+
+- **Imported nights live in `listing_external_blocks`, not `listing_blocked_dates`.** The
+  calendar editor rewrites and merges the host's own blocks, which would lose which feed a
+  night came from. Every "can this night be sold?" query reads both through
+  `CLOSED_SPANS_SQL` (`availability-core.ts`); only code that *edits* the host's blocks reads
+  `listing_blocked_dates` directly. A new availability query must use the constant.
+- **Imported nights read as `blocked`**, so guests and older app versions need no change. The
+  host also gets `synced_from` on a calendar day and `external: true` on an availability span.
+  Opening such a night clears only the host's own block; the day comes back in `skipped` with
+  `reason: 'synced'`.
+- **When feeds refresh.** Before a host accepts (if older than 30s), before a guest's request
+  is created (5 min), after someone views the availability (15 min, in the background), on
+  "Sync now", and in the daily cron. The cron is only a backstop, because Vercel's Hobby plan
+  rejects anything more frequent; on Pro, change `vercel.json` to `*/30 * * * *`.
+- **A failed sync never reopens a night.** Unreachable, timed out, not a calendar, or cut off
+  half-way: the nights already held stay closed and `last_error` says why. If only some events
+  were unreadable (`partial`), new ones are added and nothing is removed. A failed sync does
+  not stop a booking either — it falls back on the last known nights.
+- **The export leaves imported nights out**, so two sites cannot keep a cancelled stay alive
+  between them. Our own events coming back unchanged are dropped by UID.
+- **Links are fetched defensively** (`ical-fetch.ts`): https on the default port, names not IP
+  literals, every resolved address public and checked at connect time, redirects re-checked,
+  2 MB and 10 s at most.
+
+Known limits: other sites poll our link on their own schedule, often hours apart, so a double
+booking is unlikely rather than impossible. Repeating events (`RRULE`) import only their first
+date and are flagged `recurring`. If another site re-publishes the nights it imported from us
+under new UIDs, a stay the host cancels here can stay closed until that site next refreshes.
+
+Tests: `test/unit/ical-core.test.mjs`.
+
 ## /ops — the staff console
 
 **This project now owns the whole `/ops` API.** It was ported from quickin-frontend on
@@ -2746,6 +2788,7 @@ the list of record. Recent additions:
 | `cleanup-implausible-ages.mjs` | **Data repair, not a schema change**, and like `dedupe-user-emails.mjs` it reports by default and writes nothing without `--apply`. Clears `users.age` values outside 13–120 — the phone numbers `PATCH /api/local/profile` used to store as ages before it checked the range (see *An age is a number, not a channel*). Sets them to NULL rather than to a guess: the age is optional, so none is honest and an invented one is not. Run it **after** the deploy — before, and the route would let a new one straight back in |
 | `migrate-host-visibility.mjs` | `listings.unpublished_by_host` and `services.unpublished_by_host` — the fourth and last reason a row can be unpublished, and the only one the host controls. Its own column rather than a reuse of `unpublished_by_admin`/`unpublished_by_verification`, for the same reason those two are separate: each party may only release its own grip. **Nothing is backfilled** — every existing unpublished row reads "the host did not hide this", which is true, since until now they could not. Also **reports** the current visibility breakdown, including how many listings are down with no flag at all (manual `/ops` takedowns). Additive, but apply it **before** the deploy: the host projection selects the column, so a database without it fails every host read |
 | `migrate-check-times.mjs` | `listings.check_in_time` (`text NOT NULL DEFAULT '14:00'`) and `listings.check_out_time` (`text NOT NULL DEFAULT '12:00'`), 24-hour `"HH:MM"`. The DEFAULT backfills every existing listing. **Apply BEFORE the deploy** — every listing and booking read selects both columns, so a database without them fails search, listing detail and bookings |
+| `migrate-ical.mjs` | `listing_ical_exports` (one secret export token per listing), `listing_ical_feeds` (calendars a host connected) and `listing_external_blocks` (the nights those close). Additive. **Must be applied before the deploy** — search, availability, the calendar and booking all read `listing_external_blocks`. Production builds run it automatically (`package.json` → `build`, when `VERCEL_ENV=production`); a failure stops the build and leaves the live version up |
 | `migrate-ranking-indexes.mjs` | Two indexes for the search ranking — `reviews(listing_id) INCLUDE (rating, created_at)` and `bookings(listing_id, status, check_out)`. **Pure performance, no schema change:** the ranking is correct without it, so the usual order does not apply and it can be run before or after the deploy |
 
 Apply a migration to Neon **before** deploying code that reads the new columns. The

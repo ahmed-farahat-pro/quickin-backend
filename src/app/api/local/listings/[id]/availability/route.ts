@@ -1,9 +1,10 @@
-import { NextResponse } from 'next/server'
+import { after, NextResponse } from 'next/server'
 import { getListingAvailability, blockListingDates, unblockListingDates } from '@/lib/local/db'
 import { getUserFromRequest } from '@/lib/local/auth'
+import { FEED_AGE, syncListingFeeds } from '@/lib/local/ical'
 
 // A listing's calendar availability (live).
-//   GET    /api/local/listings/:id/availability            → [{id,start,end,kind,note}] unavailable spans
+//   GET    /api/local/listings/:id/availability            → [{id,start,end,kind,note,external}] unavailable spans
 //   POST   /api/local/listings/:id/availability {start,end,note?} → host blocks a range
 //   DELETE /api/local/listings/:id/availability?blockId=…   → host removes a block
 // GET is public (only dates — no guest data). POST/DELETE require the listing's host.
@@ -29,6 +30,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   try {
     const { id } = await params
     const ranges = await getListingAvailability(id)
+    // Refresh connected calendars once the response is out: this visitor does not wait,
+    // and the next read (or their own booking request) sees the newer dates.
+    after(() => syncListingFeeds(id, FEED_AGE.view))
     return NextResponse.json(ranges, { headers: CORS })
   } catch (err) {
     return NextResponse.json({ error: 'Failed to load availability', detail: String(err) }, { status: 500, headers: CORS })

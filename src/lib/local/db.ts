@@ -22,7 +22,7 @@ import {
   CANCELLATION_POLICIES,
   type CancellationPolicy,
 } from './cancellation-core'
-import { acceptBlockedSql, BookingConflictError, holdsDatesSql, hostCanCancelSql } from './availability-core'
+import { acceptBlockedSql, BookingConflictError, CLOSED_SPANS_SQL, holdsDatesSql, hostCanCancelSql } from './availability-core'
 import { cairoToday, fromPriceRawSql, fromPriceWindow } from './from-price-core'
 import { resolveResortSelection } from './resorts'
 import { normalizeResortName, validateResortName, REGION_VALUES } from './resort-core'
@@ -375,14 +375,14 @@ const PER_NIGHT_SEASONAL_SQL = perNightSeasonalSql('d')
 const PER_NIGHT_RAW_SQL = sqlWithDatePrice('d', PER_NIGHT_SEASONAL_SQL)
 
 /** This listing's taken spans as half-open dateranges (column `r`) — accepted
- *  bookings (holdsDatesSql) and host blocks, clipped to [$start, $end]. Same
+ *  bookings (holdsDatesSql) and closed spans, clipped to [$start, $end]. Same
  *  rule as getListingCalendar's 'booked'/'blocked'. For fromPriceRawSql. */
 function takenRangesSql(startParam: number, endParam: number): string {
   return `SELECT daterange(b.check_in, b.check_out) AS r FROM bookings b
            WHERE b.listing_id = l.id AND ${holdsDatesSql('b')}
              AND b.check_out > $${startParam}::date AND b.check_in <= $${endParam}::date
           UNION ALL
-          SELECT daterange(bd.start_date, bd.end_date) FROM listing_blocked_dates bd
+          SELECT daterange(bd.start_date, bd.end_date) FROM ${CLOSED_SPANS_SQL} bd
            WHERE bd.listing_id = l.id
              AND bd.end_date > $${startParam}::date AND bd.start_date <= $${endParam}::date`
 }
@@ -605,7 +605,7 @@ export async function getListings(filters: SearchFilters = {}): Promise<Listing[
       WHERE bk.listing_id = l.id AND ${holdsDatesSql('bk')}
         AND bk.check_in < $${a} AND bk.check_out > $${b}
     ) AND NOT EXISTS (
-      SELECT 1 FROM listing_blocked_dates bd
+      SELECT 1 FROM ${CLOSED_SPANS_SQL} bd
       WHERE bd.listing_id = l.id
         AND bd.start_date < $${a} AND bd.end_date > $${b}
     )`)
@@ -732,6 +732,8 @@ export interface UnavailableRange {
   end: string
   kind: 'booked' | 'blocked'
   note: string | null
+  /** Imported from a connected calendar: the host cannot remove it here. */
+  external?: boolean
 }
 
 /** Every span a listing is NOT bookable: ACCEPTED stays (confirmed/completed) plus
@@ -747,15 +749,15 @@ export async function getListingAvailability(listingId: string): Promise<Unavail
     `SELECT id::text AS id,
             to_char(check_in, 'YYYY-MM-DD') AS start,
             to_char(check_out, 'YYYY-MM-DD') AS "end",
-            'booked'::text AS kind, NULL::text AS note
+            'booked'::text AS kind, NULL::text AS note, false AS external
        FROM bookings
       WHERE listing_id = $1 AND ${holdsDatesSql('')}
      UNION ALL
-     SELECT id::text AS id,
+     SELECT id,
             to_char(start_date, 'YYYY-MM-DD') AS start,
             to_char(end_date, 'YYYY-MM-DD') AS "end",
-            'blocked'::text AS kind, note
-       FROM listing_blocked_dates
+            'blocked'::text AS kind, note, external
+       FROM ${CLOSED_SPANS_SQL} closed
       WHERE listing_id = $1
       ORDER BY start ASC`,
     [listingId]
@@ -823,6 +825,8 @@ export interface CalendarDay {
   status: DayStatus
   /** The host's note on the block covering this day, when there is one. */
   note?: string | null
+  /** Host reads only: the connected calendar(s) closing this night, e.g. "Airbnb". */
+  synced_from?: string | null
 }
 
 export interface ListingCalendar {
@@ -890,13 +894,16 @@ export async function getListingCalendar(
               WHEN EXISTS (SELECT 1 FROM bookings b
                             WHERE b.listing_id = l.id AND ${holdsDatesSql('b')}
                               AND b.check_in <= d AND b.check_out > d) THEN 'booked'
-              WHEN EXISTS (SELECT 1 FROM listing_blocked_dates bd
+              WHEN EXISTS (SELECT 1 FROM ${CLOSED_SPANS_SQL} bd
                             WHERE bd.listing_id = l.id AND bd.start_date <= d AND bd.end_date > d) THEN 'blocked'
               ELSE 'available'
             END AS status,
             (SELECT bd.note FROM listing_blocked_dates bd
               WHERE bd.listing_id = l.id AND bd.start_date <= d AND bd.end_date > d
               ORDER BY bd.start_date DESC LIMIT 1) AS note,
+            (SELECT string_agg(DISTINCT f.name, ', ')
+               FROM listing_external_blocks x JOIN listing_ical_feeds f ON f.id = x.feed_id
+              WHERE x.listing_id = l.id AND x.start_date <= d AND x.end_date > d) AS synced_from,
             ${asHost ? 'l.price_per_night' : sqlWithCommission('l.price_per_night')}::float8 AS base_price,
             l.currency,
             ${COMMISSION_RATE_SQL}::float8 AS commission_rate
@@ -924,6 +931,7 @@ export async function getListingCalendar(
       if (asHost) {
         day.guest_price = Math.round(Number(r.guest_price))
         day.note = r.note ?? null
+        day.synced_from = r.synced_from ?? null
       }
       return day
     }),
@@ -934,7 +942,8 @@ export async function getListingCalendar(
  *  selected and we refused has to be reported back or they'd believe it saved. */
 export interface CalendarUpdateResult {
   updated: number
-  skipped: { date: string; reason: 'booked' }[]
+  /** 'synced': still closed, because a connected calendar says that night is taken. */
+  skipped: { date: string; reason: 'booked' | 'synced' }[]
   calendar: ListingCalendar
 }
 
@@ -1032,11 +1041,29 @@ export async function updateListingCalendar(
       if (!setsPrice) updated = editable.length
     }
 
+    // Opening a night another site sold clears only the host's own block. Say so, or
+    // they would believe the night is back on sale.
+    let synced: string[] = []
+    if (change.blocked === false && editable.length > 0) {
+      const { rows } = await client.query(
+        `SELECT to_char(d, 'YYYY-MM-DD') AS date FROM unnest($2::date[]) AS d
+          WHERE EXISTS (SELECT 1 FROM listing_external_blocks x
+                         WHERE x.listing_id = $1 AND x.start_date <= d AND x.end_date > d)
+          ORDER BY d`,
+        [listingId, editable]
+      )
+      synced = rows.map((r) => r.date as string)
+      if (!setsPrice) updated -= synced.length
+    }
+
     await client.query('COMMIT')
     const calendar = await getListingCalendar(listingId, dates[0], dates[dates.length - 1], { asHost: true })
     return {
       updated,
-      skipped: [...bookedDays].sort().map((date) => ({ date, reason: 'booked' as const })),
+      skipped: [
+        ...[...bookedDays].sort().map((date) => ({ date, reason: 'booked' as const })),
+        ...synced.map((date) => ({ date, reason: 'synced' as const })),
+      ],
       // getListingCalendar can only be null for a listing that vanished between
       // the commit and the read; the edit still happened, so report an empty one.
       calendar: calendar ?? {
@@ -1282,14 +1309,14 @@ export async function createBooking(input: CreateBookingInput): Promise<Booking>
   // nothing: several guests may ask for the same nights and the host decides between
   // them — the alternative gave the nights to whoever clicked first, for a stay that
   // may never happen, and told everyone else the place was taken.
-  // listing_blocked_dates is part of the same question: a day the host blocked on
-  // their calendar is unavailable even though no booking exists for it.
+  // CLOSED_SPANS_SQL is part of the same question: a day the host blocked, or another
+  // site's calendar closed, is unavailable even though no booking exists for it.
   const clash = await pool.query(
     `SELECT 1 FROM bookings
        WHERE listing_id = $1 AND ${holdsDatesSql('')}
          AND check_in < $2 AND check_out > $3
      UNION ALL
-     SELECT 1 FROM listing_blocked_dates
+     SELECT 1 FROM ${CLOSED_SPANS_SQL} closed
        WHERE listing_id = $1
          AND start_date < $2 AND end_date > $3
      LIMIT 1`,
@@ -3325,7 +3352,7 @@ export async function setBookingStatus(
            WHERE b.listing_id = $1 AND b.id <> $2 AND ${holdsDatesSql('b')}
              AND b.check_in < $3 AND b.check_out > $4
          UNION ALL
-         SELECT false AS cancellable FROM listing_blocked_dates
+         SELECT false AS cancellable FROM ${CLOSED_SPANS_SQL} closed
            WHERE listing_id = $1
              AND start_date < $3 AND end_date > $4`,
         [req.listing_id, bookingId, req.check_out, req.check_in]

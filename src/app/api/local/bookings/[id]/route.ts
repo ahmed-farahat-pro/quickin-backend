@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { getBookingById, setBookingStatus, setBookingNotes } from '@/lib/local/db'
 import { BookingConflictError } from '@/lib/local/availability-core'
 import { getUserFromRequest } from '@/lib/local/auth'
+import { syncBookingFeeds } from '@/lib/local/ical'
 import { cancelAcceptedBookingAsHost, HostCancelPaidError } from '@/lib/local/host-cancel'
 
 // Single reservation.
@@ -75,6 +76,9 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     if (!status) {
       return NextResponse.json({ error: 'status must be "confirm", "reject" or "cancel"' }, { status: 400, headers: CORS })
     }
+    // Accepting is the moment a double booking would become real, so read the connected
+    // calendars now. Outside setBookingStatus: it holds a row lock, and a download must not.
+    if (status === 'confirmed') await syncBookingFeeds(id, user.id)
     const updated = await setBookingStatus(id, user.id, status)
     if (!updated) {
       return NextResponse.json(

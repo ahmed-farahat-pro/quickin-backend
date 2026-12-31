@@ -3,6 +3,7 @@ import { createBooking, getIdentityState, getUserBookings, submitPaymentProof } 
 import { bookingIdentityBlock } from '@/lib/local/signup-identity-core'
 import { profileActionBlock } from '@/lib/local/profile-completion-core'
 import { getUserFromRequest } from '@/lib/local/auth'
+import { FEED_AGE, syncListingFeeds } from '@/lib/local/ical'
 
 // Bookings API (no Supabase). Auth via Bearer token (mobile) or qk_token cookie (web).
 //   GET  /api/local/bookings           → the signed-in user's reservations
@@ -84,6 +85,8 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'That screenshot is too large (max ~3.5MB)' }, { status: 400, headers: CORS })
       }
     }
+    // Ask the connected calendars first, so nights just sold elsewhere are refused here.
+    await syncListingFeeds(String(listingId), FEED_AGE.request, 5_000)
     let booking = await createBooking({
       listingId, userId: user.id, checkIn, checkOut, guests,
       adults: body.adults, children: body.children, infants: body.infants, pets: body.pets,
