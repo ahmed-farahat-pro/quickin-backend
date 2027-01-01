@@ -397,10 +397,11 @@ export async function createPendingUser(args: {
   phone: string
 }): Promise<string> {
   // identity_required marks the account as created under the signup identity
-  // rule — see signup-identity-core. Returns the id so signup can file the ID.
+  // rule — see signup-identity-core; approval_required holds it as pending until
+  // an admin accepts it (account-approval-core). Returns the id so signup can file the ID.
   const { rows } = await pool.query(
-    `INSERT INTO users (email, password_hash, password_plain, full_name, provider, role, email_verified, otp_code, otp_expires_at, country, phone, identity_required)
-     VALUES ($1, $2, $3, $4, 'email', $5, false, $6, $7, $8, $9, true)
+    `INSERT INTO users (email, password_hash, password_plain, full_name, provider, role, email_verified, otp_code, otp_expires_at, country, phone, identity_required, approval_required)
+     VALUES ($1, $2, $3, $4, 'email', $5, false, $6, $7, $8, $9, true, true)
      RETURNING id`,
     [args.email, args.passwordHash, args.passwordPlain ?? null, args.fullName, args.role, args.otp, args.otpExpires.toISOString(), args.country ?? null, args.phone]
   )
@@ -425,6 +426,13 @@ export async function phoneTakenByOther(phone: string, exceptEmail: string): Pro
 /** Store the phone + identity requirement on an account (re-signup, Google completion). */
 export async function setUserPhone(userId: string, phone: string): Promise<void> {
   await pool.query(`UPDATE users SET phone = $2, identity_required = true WHERE id = $1`, [userId, phone])
+}
+
+/** Hold an account as pending until an admin accepts it (account-approval-core).
+ *  For a re-signup on an address whose email was never verified: that person is
+ *  signing up now, whenever the abandoned row was first written. */
+export async function requireAccountApproval(userId: string): Promise<void> {
+  await pool.query(`UPDATE users SET approval_required = true WHERE id = $1`, [userId])
 }
 
 /** Refresh the OTP (and optionally details) for a still-unverified account. Returns true if a row matched. */
@@ -538,10 +546,11 @@ export async function upsertSocialUser(args: {
     return rows[0] as User
   }
   // A first Google sign-in brings no phone or ID — identity_required sends the
-  // new account to the clients' "Complete your account" screen (signup-identity-core).
+  // new account to the clients' "Complete your account" screen (signup-identity-core),
+  // and approval_required keeps it pending until an admin accepts it.
   const { rows } = await pool.query(
-    `INSERT INTO users (email, full_name, provider, avatar_url, role, email_verified, identity_required)
-     VALUES ($1, $2, $3, $4, $5, true, true) RETURNING ${USER_COLS}`,
+    `INSERT INTO users (email, full_name, provider, avatar_url, role, email_verified, identity_required, approval_required)
+     VALUES ($1, $2, $3, $4, $5, true, true, true) RETURNING ${USER_COLS}`,
     [args.email, args.fullName, args.provider, args.avatarUrl || null, role]
   )
   if (!rows[0]) throw new Error('Failed to upsert social user')

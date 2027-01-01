@@ -1,7 +1,8 @@
 // Signup identity — every account created from 2026-11-13 on must give a phone
 // number and an identity document (type, number, front and back photos) when it
 // signs up, guest or host alike. The document goes to the same /ops review queue
-// the host application uses; signing up does not wait for it.
+// the host application uses. Accounts that need an admin's acceptance are held by
+// account-approval-core, not here.
 //
 // Only NEW accounts carry the requirement. `users.identity_required` is set when
 // the row is created (email signup or first Google sign-in) and never back-filled,
@@ -11,7 +12,8 @@
 //   - a Google account that arrived without the documents must complete them
 //     before using the app (`identity_complete: false` → the clients' blocking
 //     "Complete your account" screen, POST /api/local/account/identity);
-//   - a PENDING document does not stop anything — the guest may browse and book;
+//   - a PENDING document does not stop anything HERE (account-approval-core stops
+//     a new account from booking until the document is approved);
 //   - a REJECTED document stops new bookings until the guest re-uploads (the
 //     resubmission is pending again, which lifts the block).
 // The host publish gate in host-verification-core is separate and unchanged.

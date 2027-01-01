@@ -8,6 +8,7 @@ import {
   OTP_TTL_MS,
   blockedAccountResponse,
   setUserPhone,
+  requireAccountApproval,
 } from '@/lib/local/auth'
 import { submitVerificationImages } from '@/lib/local/db'
 import { readSignupIdentity } from '@/lib/local/signup-identity'
@@ -45,6 +46,7 @@ export async function OPTIONS() {
 // and is filed as a pending host application. No role = guest, the old behaviour.
 // Returns { pending: true, email } (NO token yet). The account is created unverified;
 // the client then calls /api/auth/verify-otp with the code to activate + receive a token.
+// It stays pending — browse only — until an admin accepts it (account-approval-core).
 export async function POST(req: Request) {
   try {
     const body = await req.json()
@@ -137,6 +139,7 @@ export async function POST(req: Request) {
       // Unverified account re-signing up → refresh its OTP + details.
       await setUserOtp({ email: cleanEmail, otp, otpExpires, passwordHash: hashPassword(String(password)), passwordPlain: String(password), fullName, role: 'user', country })
       await setUserPhone(existing.id, identity.phone)
+      await requireAccountApproval(existing.id)
       userId = existing.id
     } else {
       userId = await createPendingUser({ email: cleanEmail, passwordHash: hashPassword(String(password)), passwordPlain: String(password), fullName, role: 'user', otp, otpExpires, country, phone: identity.phone })

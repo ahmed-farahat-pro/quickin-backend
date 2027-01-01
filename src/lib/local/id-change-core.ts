@@ -41,16 +41,12 @@ export const ID_CHANGE_ACTIONS = ['approve', 'reject'] as const
 export type IdChangeAction = (typeof ID_CHANGE_ACTIONS)[number]
 
 /**
- * Egypt's national ID is exactly 14 digits, which is why `id_verifications.id_number`
- * has always been documented as such. Enforcing it catches the transposed and
- * truncated numbers that a free-text field silently accepted for years. Someone whose
- * national document is not Egyptian has two other doc types to choose from, so this
- * is a real check rather than a wall.
+ * The only bound on a document number. People of any nationality sign up, and
+ * national IDs, passports and permits differ in length, letters and punctuation by
+ * country, so no format is checked: the reviewer reads the number against the photo.
+ * The ceiling just keeps a pasted essay out of the column.
  */
-export const NATIONAL_ID_DIGITS = 14
-/** Passport and residence-permit numbers vary by issuer, so only the bounds are fixed. */
-export const MIN_DOCUMENT_NUMBER_CHARS = 5
-export const MAX_DOCUMENT_NUMBER_CHARS = 24
+export const MAX_DOCUMENT_NUMBER_CHARS = 64
 /** The optional note the user writes to explain the correction. */
 export const MAX_ID_CHANGE_REASON_CHARS = 300
 /** The operator's note, which doubles as the rejection reason shown to the user. */
@@ -113,44 +109,28 @@ export function isMissingRelationError(e: unknown): boolean {
 }
 
 /**
- * Canonical form of a document number: upper-cased, with the spaces and dashes people
- * type for readability removed. Comparing canonical forms is what stops "A 123-456"
- * and "a123456" being filed as a change when nothing actually changed.
+ * Canonical form of a document number: upper-cased, Arabic-Indic and Persian digits
+ * folded to ASCII, with the spaces and dashes people type for readability removed.
+ * Comparing canonical forms is what stops "A 123-456" and "a123456" being filed as a
+ * change when nothing actually changed.
  */
 export function canonicalDocumentNumber(v: unknown): string {
-  return String(v ?? '').toUpperCase().replace(/[\s-]+/g, '')
+  return String(v ?? '')
+    .replace(/[٠-٩۰-۹]/g, (d) => String((d.codePointAt(0) as number) & 0xf))
+    .toUpperCase()
+    .replace(/[\s-]+/g, '')
 }
 
 /**
- * Validate the number being requested, against the rules for the document it is on.
- * THROWS rather than coercing — a silently corrected identity number is worse than a
- * refused one, because the reviewer would approve a value the user never typed.
- *
- * `docType` is the already-normalized key from host-verification-core; an unknown or
- * absent one falls back to the generic bounds rather than refusing, so adding a doc
- * type there never bricks this queue.
+ * The number to store, whatever document and country it is from. Any format is
+ * accepted (see MAX_DOCUMENT_NUMBER_CHARS); only an empty or absurdly long one
+ * THROWS.
  */
-export function normalizeDocumentNumber(v: unknown, docType?: unknown): string {
+export function normalizeDocumentNumber(v: unknown): string {
   const raw = canonicalDocumentNumber(v)
   if (!raw) throw new IdChangeError('Please enter the number on your document')
-
-  if (String(docType ?? '') === 'national_id') {
-    if (!/^\d+$/.test(raw)) {
-      throw new IdChangeError('A national ID number is digits only')
-    }
-    if (raw.length !== NATIONAL_ID_DIGITS) {
-      throw new IdChangeError(`A national ID number is ${NATIONAL_ID_DIGITS} digits`)
-    }
-    return raw
-  }
-
-  if (!/^[A-Z0-9]+$/.test(raw)) {
-    throw new IdChangeError('A document number can only contain letters and numbers')
-  }
-  if (raw.length < MIN_DOCUMENT_NUMBER_CHARS || raw.length > MAX_DOCUMENT_NUMBER_CHARS) {
-    throw new IdChangeError(
-      `A document number is between ${MIN_DOCUMENT_NUMBER_CHARS} and ${MAX_DOCUMENT_NUMBER_CHARS} characters`
-    )
+  if (raw.length > MAX_DOCUMENT_NUMBER_CHARS) {
+    throw new IdChangeError(`A document number can be at most ${MAX_DOCUMENT_NUMBER_CHARS} characters`)
   }
   return raw
 }

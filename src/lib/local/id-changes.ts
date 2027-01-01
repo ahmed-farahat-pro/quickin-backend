@@ -163,7 +163,7 @@ export async function submitIdChangeRequest(args: {
   const { userId, docType } = args
   if (!isUuid(userId)) throw new IdChangeError('Invalid user')
 
-  const requested = normalizeDocumentNumber(args.requestedValue, docType)
+  const requested = normalizeDocumentNumber(args.requestedValue)
   const front = normalizeDocumentImage(args.front, 'The front of your document')
   assertReviewable(front)
   const back = normalizeDocumentImage(args.back, 'The back of your document')

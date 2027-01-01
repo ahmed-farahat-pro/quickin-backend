@@ -46,7 +46,7 @@ export async function readSignupIdentity(
 
   let idNumber = ''
   try {
-    idNumber = normalizeDocumentNumber(b.id_number ?? b.idNumber, docType ?? undefined)
+    idNumber = normalizeDocumentNumber(b.id_number ?? b.idNumber)
   } catch (e) {
     fields.id_number = e instanceof Error ? e.message : 'Please enter the number on your document'
   }

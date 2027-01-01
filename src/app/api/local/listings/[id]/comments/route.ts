@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getIdentityState } from '@/lib/local/db'
 import { profileActionBlock } from '@/lib/local/profile-completion-core'
+import { approvalBlock } from '@/lib/local/account-approval-core'
 import { getUserFromRequest, rateLimit } from '@/lib/local/auth'
 import { createListingComment, getListingComments } from '@/lib/local/listing-comments'
 import { COMMENT_RATE_MAX, COMMENT_RATE_WINDOW_MS } from '@/lib/local/listing-comments-core'
@@ -34,12 +35,18 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (!user) return NextResponse.json({ error: 'Please sign in to comment' }, { status: 401, headers: CORS })
     // The acknowledge gate a moderator's warning sets — it used to guard chat,
     // and comments are where that conversation moved.
-    const profileBlock = profileActionBlock(await getIdentityState(user.id), 'comment')
+    const account = await getIdentityState(user.id)
+    const profileBlock = profileActionBlock(account, 'comment')
     if (profileBlock) {
       return NextResponse.json(
         { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
         { status: 403, headers: CORS }
       )
+    }
+    // A new account is pending until an admin accepts it (account-approval-core).
+    const pendingBlock = approvalBlock(account)
+    if (pendingBlock) {
+      return NextResponse.json({ error: pendingBlock.message, code: pendingBlock.code }, { status: 403, headers: CORS })
     }
     const warning = await pendingWarningFor(user.id)
     if (warning) return NextResponse.json(warningGateBody(warning), { status: WARNING_GATE_STATUS, headers: CORS })

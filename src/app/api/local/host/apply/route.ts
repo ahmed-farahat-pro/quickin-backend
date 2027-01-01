@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getUserFromRequest } from '@/lib/local/auth'
 import { profileActionBlock } from '@/lib/local/profile-completion-core'
+import { approvalBlock } from '@/lib/local/account-approval-core'
 import {
   getApplicantProfile,
   getHostState,
@@ -67,12 +68,18 @@ export async function POST(req: Request) {
     if (!me || me.id === 'admin') {
       return NextResponse.json({ error: 'Not signed in' }, { status: 401, headers: CORS })
     }
-    const profileBlock = profileActionBlock(await getIdentityState(me.id), 'host_apply')
+    const account = await getIdentityState(me.id)
+    const profileBlock = profileActionBlock(account, 'host_apply')
     if (profileBlock) {
       return NextResponse.json(
         { error: profileBlock.message, code: profileBlock.code, missing: profileBlock.missing },
         { status: 403, headers: CORS }
       )
+    }
+    // A new account is pending until an admin accepts it (account-approval-core).
+    const pendingBlock = approvalBlock(account)
+    if (pendingBlock) {
+      return NextResponse.json({ error: pendingBlock.message, code: pendingBlock.code }, { status: 403, headers: CORS })
     }
     const b = await req.json().catch(() => ({}))
     // Collapses whitespace and drops invisibles as well as trimming, so what we

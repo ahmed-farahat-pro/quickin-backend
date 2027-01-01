@@ -32,7 +32,7 @@ npm run dev        # API at http://localhost:4000
 | GET  | `/api/local/profile/id-change` | The signed-in user's ID number and the state of any request to change it → `{ current, request, can_request, available }`. The request half **degrades**: if `id_change_requests` has not been migrated onto this database the read still answers with the number on file, `request: null` and `available: false`, rather than taking the Edit Profile row down with it |
 | POST | `/api/local/profile/id-change` | File a change request: `{ requested_value, doc_type, front, back?, reason? }`. **`front` is required** — without a document the reviewer has nothing to check the number against. Resubmitting replaces a request still awaiting review. **503 `{ code: 'id_change_unavailable' }`** when the table has not been migrated onto this database — not a 500, because nothing about the request is wrong and "try again later" is true |
 | DELETE | `/api/local/profile/id-change` | Withdraw a request still awaiting review (a decided one stays, as the record of the decision) |
-| POST | `/api/local/bookings` | Create a reservation (auth required). `403 {error, code}` with `code` `identity_incomplete` \| `identity_rejected` for an account that owes its phone/ID or had its ID rejected — see [Every new account gives a phone and an ID](#every-new-account-gives-a-phone-and-an-id) |
+| POST | `/api/local/bookings` | Create a reservation (auth required). `403 {error, code}` with `code` `identity_incomplete` \| `identity_rejected` \| `account_pending` for an account that owes its phone/ID, had its ID rejected, or is awaiting an admin — see [Every new account gives a phone and an ID](#every-new-account-gives-a-phone-and-an-id) |
 | GET  | `/api/local/bookings` | The signed-in user's reservations. Each carries `host_phone` — the host's number, **`null` until the booking is `confirmed`/`completed` AND `payment_status='paid'`** |
 | GET\|POST | `/api/local/chat`, `/api/local/bookings/:id/messages` | **Removed 2026-10-02 — answer 410** `{error}` with a sentence the old apps can show. Host ⇄ guest messaging was replaced by listing comments (below); the old threads stay in the database, unread |
 | GET  | `/api/local/listings/:id/comments` | **Public** Q&A on a listing, newest first (max 200): `{ comments: [{ id, listing_id, user_id, author_name, author_avatar, body, created_at, mine, reply: {body, created_at} \| null }], is_host, can_comment }`. Auth optional — it only decides `mine`, `is_host` (show reply controls) and `can_comment` (signed in, not the host, listing published). See Listing comments below |
@@ -2077,7 +2077,7 @@ Since 2026-11-13 every account created — guest or host — hands over a **phon
 and an identity document** (`doc_type`, `id_number`, front and back photos) at signup.
 The rule is `src/lib/local/signup-identity-core.ts`; field checks reuse `phone-core`,
 `host-verification-core` (`normalizeDocType`, `isIdDocumentImage`) and `id-change-core`
-(`normalizeDocumentNumber` — a national ID is 14 digits), run by
+(`normalizeDocumentNumber` — any format from any country, up to 64 characters), run by
 `signup-identity.ts`'s `readSignupIdentity`.
 
 - **New accounts only.** `users.identity_required` is set when the row is created
@@ -2088,7 +2088,7 @@ The rule is `src/lib/local/signup-identity-core.ts`; field checks reuse `phone-c
 - **First Google sign-in** creates the account with nothing on file, so it reads
   `identity_complete: false`; the clients hold it on a blocking "Complete your account"
   screen that posts to `POST /api/local/account/identity`.
-- **Pending** ID: nothing is blocked (the host publish gate is separate). **Rejected**
+- **Pending** ID: see [A new account waits for an admin](#a-new-account-waits-for-an-admin). **Rejected**
   ID: `POST /api/local/bookings` refuses with `code: identity_rejected` until the user
   re-uploads through `POST /api/local/verification` (pending again).
 - **One account per phone**: `phoneTakenByOther` refuses a number another
@@ -2096,6 +2096,25 @@ The rule is `src/lib/local/signup-identity-core.ts`; field checks reuse `phone-c
 - Every auth response (`withHostState`) and `/api/auth/me` carry `identity_required`,
   `identity_complete`, `verification_status`, `verification_note`.
 - The phone is **not** SMS-verified — format only.
+
+## A new account waits for an admin
+
+A new account is **pending** until an admin accepts it. Accepting is approving its ID in
+`/ops` → ID verifications, or approving the host application the ID is linked to. The rule
+is `src/lib/local/account-approval-core.ts`.
+
+- **New accounts only.** `users.approval_required` is set when the row is created (email
+  signup, first Google sign-in) or when a never-verified address signs up again. It is
+  never back-filled, so existing accounts are unaffected.
+- A pending account can sign in and browse. Booking, commenting, replying to comments and
+  applying to host answer `403 { error, code: 'account_pending' }`. Creating or publishing
+  a listing already needs a verified ID.
+- A **rejected** account gets `code: 'identity_rejected'` on the same actions until it
+  re-uploads, which makes it pending again.
+- An accepted user who files a new document stays accepted: the rule reads
+  `users.verification_status`, which a resubmission does not downgrade from `verified`.
+- Every auth response and `/api/auth/me` carry `approval_status`
+  (`approved | pending | rejected`).
 
 ## Account verification — the verified badge
 
@@ -2730,6 +2749,7 @@ the list of record. Recent additions:
 | `migrate-host-verification.mjs` | `id_verifications.doc_type`, `host_applications.verification_id` (links an application to the ID filed with it), `listings.unpublished_by_verification`, and the host verification-status index. Also **reports** how many approved hosts are unverified and how many live listings they hold — read that before deploying, since the gate is a hard cutover |
 | `migrate-commission.mjs` | Makes the platform commission safe on any database: creates `app_settings` if absent, seeds `platform_commission_rate`, adds `bookings.commission_rate` — and backfills it on **every** booking, not just paid ones (`migrate-analytics.mjs` only did the paid ones, which was fine when the column was a reporting field and is not now that guest prices derive from it) |
 | `migrate-host-terms.mjs` | `host_applications.terms_version` + `terms_accepted_at`. Run it **before** deploying — `POST /api/local/host/apply` WRITES both and 500s without them |
+| `migrate-account-approval.mjs` | `users.approval_required` (default false — never back-filled). Runs automatically on production builds, because signup and first Google sign-in WRITE the column and 500 without it |
 | `migrate-signup-identity.mjs` | `users.identity_required` (default false — never back-filled) and a partial index on `users.phone` for the one-account-per-phone check. Run it **before** deploying — signup and first Google sign-in WRITE the column and 500 without it |
 | `migrate-host-response-alerts.mjs` | `host_response_alerts` (one row per booking request a host left unanswered 24h+) and a partial index on pending bookings by `created_at`. Run it **before** deploying — the cron and the ops screen 500 without it (the alert centre degrades to 0) |
 | `migrate-activity.mjs` | `user_logins` (the one activity event nothing recorded) plus timestamp indexes on `users`/`listings`/`payment_proofs` and a partial index on open reports — the derived activity feed and alert centre in `/ops` |

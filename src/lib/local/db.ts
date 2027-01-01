@@ -101,6 +101,7 @@ import type { ListingCapacityField } from './listing-capacity-policy'
 import { checkOwnershipDoc, ownershipDocProblemMessage } from './ownership-doc-core'
 import { identityState, type IdentityState } from './signup-identity-core'
 import { profileCompletion, type ProfileCompletion } from './profile-completion-core'
+import { approvalState, type ApprovalState } from './account-approval-core'
 import {
   DEFAULT_CHECK_IN_TIME,
   DEFAULT_CHECK_OUT_TIME,
@@ -4023,29 +4024,34 @@ export async function withHostState<T extends { id: string }>(user: T): Promise<
 
 /** The signup identity fields (signup-identity-core) for a user — carried by
  *  /api/auth/me and every auth response, and read by the booking gate. On a DB
- *  without users.identity_required (42703) every account reads as not required,
+ *  without users.identity_required / approval_required (42703) every account reads as not required,
  *  which is exactly the pre-cutover behaviour. */
 export async function getIdentityState(userId: string): Promise<AccountIdentityState> {
   const verification = await getVerificationStatusFromTable(userId)
   let required = false
+  let approvalRequired = false
+  let accountVerification: string | null = null
   let phone: string | null = null
   let fullName: string | null = null
   let isHost = false
   if (isUuid(userId)) {
     try {
       const { rows } = await pool.query(
-        `SELECT COALESCE(identity_required, false) AS required, phone, full_name,
+        `SELECT COALESCE(identity_required, false) AS required, approval_required, verification_status,
+                phone, full_name,
                 (COALESCE(is_host, false) = true OR role = 'host') AS is_host
            FROM users WHERE id = $1`,
         [userId]
       )
       required = Boolean(rows[0]?.required)
+      approvalRequired = Boolean(rows[0]?.approval_required)
+      accountVerification = rows[0]?.verification_status ?? null
       phone = rows[0]?.phone ?? null
       fullName = rows[0]?.full_name ?? null
       isHost = Boolean(rows[0]?.is_host)
     } catch (err) {
       if ((err as { code?: string }).code !== '42703') throw err
-      // Pre-migration DB: identity_required is absent — read the rest without it.
+      // Pre-migration DB: one of the requirement columns is absent — read the rest without it.
       const { rows } = await pool.query(
         `SELECT phone, full_name, (COALESCE(is_host, false) = true OR role = 'host') AS is_host
            FROM users WHERE id = $1`,
@@ -4072,6 +4078,7 @@ export async function getIdentityState(userId: string): Promise<AccountIdentityS
       isHost,
       hasPayout,
     }),
+    ...approvalState({ approvalRequired, verificationStatus: accountVerification }),
   }
 }
 
@@ -4093,8 +4100,8 @@ export async function saveProfileBasics(
   )
 }
 
-/** The signup identity fields plus the profile-completion fields every account carries. */
-export type AccountIdentityState = IdentityState & ProfileCompletion
+/** The signup identity, profile-completion and approval fields every account carries. */
+export type AccountIdentityState = IdentityState & ProfileCompletion & ApprovalState
 
 /** The signed-in user's application, or null when they never applied. */
 export async function getHostApplication(userId: string): Promise<HostApplication | null> {
@@ -6585,7 +6592,7 @@ export async function reviewVerification(
       type: 'verification',
       title: verified ? 'Identity verified' : 'Identity check update',
       body: (verified
-      ? 'Your ID was verified — your account is now verified and you can publish listings.'
+      ? 'Your ID was verified and your account is approved. You can now book stays, and approved hosts can publish listings.'
       : (note ? `We could not verify your ID: ${note}` : 'We could not verify your ID. Please re-submit a clear photo.')
     ) + listingNote,
       link: verified ? '/host' : '/verify-id',

@@ -21,8 +21,6 @@ import {
   MAX_ID_CHANGE_IMAGE_CHARS,
   MAX_ID_CHANGE_NOTE_CHARS,
   MAX_ID_CHANGE_REASON_CHARS,
-  MIN_DOCUMENT_NUMBER_CHARS,
-  NATIONAL_ID_DIGITS,
   assertActuallyChanges,
   assertRejectionExplained,
   assertReviewable,
@@ -66,59 +64,27 @@ describe('canonicalDocumentNumber', () => {
   })
 })
 
-describe('normalizeDocumentNumber — national ID', () => {
-  test('accepts exactly 14 digits', () => {
-    assert.equal(NATIONAL_ID_DIGITS, 14)
-    assert.equal(normalizeDocumentNumber(VALID_NATIONAL_ID, 'national_id'), VALID_NATIONAL_ID)
+describe('normalizeDocumentNumber — any nationality', () => {
+  test('accepts national IDs of any length and format', () => {
+    assert.equal(normalizeDocumentNumber('298 0101 1234567'), '29801011234567') // Egypt
+    assert.equal(normalizeDocumentNumber('1012345678'), '1012345678') // Saudi Arabia
+    assert.equal(normalizeDocumentNumber('784-1990-1234567-1'), '784199012345671') // UAE
+    assert.equal(normalizeDocumentNumber('12345678z'), '12345678Z') // Spain
+    assert.equal(normalizeDocumentNumber('12 A/345.6'), '12A/345.6')
+    assert.equal(normalizeDocumentNumber('A1'), 'A1')
   })
 
-  test('accepts one typed with separators, storing the canonical form', () => {
-    assert.equal(normalizeDocumentNumber('298 0101 1234567', 'national_id'), VALID_NATIONAL_ID)
+  test('folds Arabic-Indic digits, so one number is stored one way', () => {
+    assert.equal(normalizeDocumentNumber('٢٩٨٠١٠١١٢٣٤٥٦٧'), '29801011234567')
   })
 
-  test('refuses the truncated and transposed numbers a free-text field used to accept', () => {
-    assertRejects(() => normalizeDocumentNumber('2980101123456', 'national_id'), /14 digits/)
-    assertRejects(() => normalizeDocumentNumber('298010112345678', 'national_id'), /14 digits/)
-  })
-
-  test('refuses letters — a national ID is digits only', () => {
-    assertRejects(() => normalizeDocumentNumber('2980101123456A', 'national_id'), /digits only/)
-  })
-})
-
-describe('normalizeDocumentNumber — passport and residence permit', () => {
-  test('accepts alphanumeric within the bounds', () => {
-    assert.equal(normalizeDocumentNumber('a12345678', 'passport'), 'A12345678')
-    assert.equal(normalizeDocumentNumber('rp-998877', 'residence_permit'), 'RP998877')
-  })
-
-  test('enforces the length bounds', () => {
-    assertRejects(() => normalizeDocumentNumber('A1', 'passport'), /between/)
-    assertRejects(
-      () => normalizeDocumentNumber('A'.repeat(MAX_DOCUMENT_NUMBER_CHARS + 1), 'passport'),
-      /between/,
-    )
-    assert.equal(
-      normalizeDocumentNumber('A'.repeat(MIN_DOCUMENT_NUMBER_CHARS), 'passport').length,
-      MIN_DOCUMENT_NUMBER_CHARS,
-    )
-  })
-
-  test('refuses punctuation that is neither a space nor a dash', () => {
-    assertRejects(() => normalizeDocumentNumber('AB_123456', 'passport'), /letters and numbers/)
-    assertRejects(() => normalizeDocumentNumber("AB'123456", 'passport'), /letters and numbers/)
-  })
-
-  test('an unknown doc type falls back to the generic bounds instead of refusing', () => {
-    // Adding a type to host-verification-core's DOC_TYPES must never brick this queue.
-    assert.equal(normalizeDocumentNumber('AB123456', 'drivers_licence'), 'AB123456')
-    assert.equal(normalizeDocumentNumber('AB123456', undefined), 'AB123456')
-  })
-
-  test('refuses an empty number outright', () => {
-    for (const v of ['', '   ', null, undefined]) {
-      assertRejects(() => normalizeDocumentNumber(v, 'passport'), /enter the number/)
+  test('refuses only an empty or absurdly long number', () => {
+    for (const v of ['', '   ', '--', null, undefined]) {
+      assertRejects(() => normalizeDocumentNumber(v), /enter the number/)
     }
+    const max = 'A'.repeat(MAX_DOCUMENT_NUMBER_CHARS)
+    assert.equal(normalizeDocumentNumber(max), max)
+    assertRejects(() => normalizeDocumentNumber(max + 'A'), /at most/)
   })
 })
 
