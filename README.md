@@ -2581,8 +2581,8 @@ Accepted is not paid, so accepting one guest does not turn the others away:
 | Step | The accepted booking | The other pending requests for those nights |
 |---|---|---|
 | Host accepts A | `confirmed`, holds the dates | Stay `pending`. The host cannot accept them (`409`) and those guests are told nothing |
-| A's payment is confirmed | paid | **Declined**, with the ordinary notification, push and email |
-| Host cancels A before that | `cancelled`, dates released | Still `pending`, and the host can accept one |
+| A's payment is confirmed | paid | **Declined**. The notification, push and email say the dates are no longer available (`DATES_GONE_MESSAGE` in `db.ts`), not the ordinary decline wording |
+| Host cancels A before that | `cancelled`, dates released. A is sent `DATES_GONE_MESSAGE` too | Still `pending`, and the host can accept one |
 
 There is no payment deadline: an accepted guest who never pays keeps the dates until the
 host cancels them. New guests cannot request those nights meanwhile.

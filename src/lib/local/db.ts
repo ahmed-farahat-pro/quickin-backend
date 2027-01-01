@@ -3275,6 +3275,11 @@ const HOST_DECIDE_SQL = `
     FROM listings l
    WHERE b.id = $1 AND b.listing_id = l.id AND l.host_id = $2 AND b.status = 'pending'`
 
+/** What a guest is told when they lose a stay they did not give up: the host called off
+ *  their accepted reservation, or another guest's payment for the same nights was confirmed. */
+const DATES_GONE_MESSAGE =
+  'The selected dates are no longer available for this unit. Please choose another available option'
+
 /**
  * Host confirms or rejects a PENDING booking for one of THEIR listings. Returns
  * null if not allowed (not their listing, or it is no longer pending).
@@ -3290,11 +3295,16 @@ const HOST_DECIDE_SQL = `
  * unacceptable, until the accepted guest's payment is confirmed
  * (declineDisplacedRequests) or the host calls that reservation off
  * (hostCancelAcceptedBooking) and picks someone else.
+ *
+ * `displaced` marks a rejection caused by another guest's confirmed payment rather
+ * than by the host's own choice: the guest is sent DATES_GONE_MESSAGE instead of the
+ * ordinary decline wording.
  */
 export async function setBookingStatus(
   bookingId: string,
   hostUserId: string,
-  status: 'confirmed' | 'rejected'
+  status: 'confirmed' | 'rejected',
+  { displaced = false }: { displaced?: boolean } = {}
 ): Promise<Booking | null> {
   if (!isUuid(bookingId) || !isUuid(hostUserId)) return null
 
@@ -3370,14 +3380,18 @@ export async function setBookingStatus(
       title: confirmed ? 'Reservation accepted' : 'Reservation declined',
       body: confirmed
         ? `${updated.title} — send your payment to confirm the stay`
-        : `Your stay at ${updated.title}`,
+        : displaced
+          ? DATES_GONE_MESSAGE
+          : `Your stay at ${updated.title}`,
       link: `/reservation/${updated.id}`,
     })
     await sendPush(updated.user_id, {
       title: confirmed ? 'Reservation accepted 🎉' : 'Reservation update',
       body: confirmed
         ? `${updated.title} — pay now to confirm your stay`
-        : `Your request for ${updated.title} wasn’t accepted`,
+        : displaced
+          ? DATES_GONE_MESSAGE
+          : `Your request for ${updated.title} wasn’t accepted`,
       link: `/reservation/${updated.id}`,
     })
     const guestEmail = await userEmail(updated.user_id)
@@ -3404,10 +3418,12 @@ export async function setBookingStatus(
           guestEmail,
           'Update on your reservation — Quick In',
           'Your request wasn’t accepted',
-          [
-            `Unfortunately your request for <strong>${updated.title}</strong> wasn’t accepted this time.`,
-            'There are plenty of other boutique stays waiting for you.',
-          ],
+          displaced
+            ? [DATES_GONE_MESSAGE]
+            : [
+                `Unfortunately your request for <strong>${updated.title}</strong> wasn’t accepted this time.`,
+                'There are plenty of other boutique stays waiting for you.',
+              ],
           { label: 'Explore stays', url: `${WEB_URL}/explore` }
         )
       }
@@ -3426,7 +3442,7 @@ export async function setBookingStatus(
  * called off leaves the waiting guests alone.
  *
  * Never throws. The payment is already committed, and a failed decline must not
- * report it as failed. Each guest gets the ordinary decline notification, push and email.
+ * report it as failed. Each guest is sent DATES_GONE_MESSAGE in-app, by push and by email.
  */
 export async function declineDisplacedRequests(bookingId: string): Promise<number> {
   let declined = 0
@@ -3444,7 +3460,7 @@ export async function declineDisplacedRequests(bookingId: string): Promise<numbe
       // Best-effort per request: one guest's email bouncing must not leave the rest
       // waiting on a request that can never be accepted.
       try {
-        if (await setBookingStatus(r.id, r.host_id, 'rejected')) declined++
+        if (await setBookingStatus(r.id, r.host_id, 'rejected', { displaced: true })) declined++
       } catch (err) {
         console.error('paid: failed to decline displaced request', r.id, err)
       }
@@ -3494,12 +3510,12 @@ export async function hostCancelAcceptedBooking(
   await createNotification(booking.user_id, {
     type: 'booking_cancelled',
     title: 'Reservation cancelled by the host',
-    body: `Your stay at ${booking.title} was cancelled. Please don't send a payment for it.`,
+    body: DATES_GONE_MESSAGE,
     link: `/reservation/${booking.id}`,
   })
   await sendPush(booking.user_id, {
     title: 'Reservation cancelled',
-    body: `The host cancelled your stay at ${booking.title}`,
+    body: DATES_GONE_MESSAGE,
     link: `/reservation/${booking.id}`,
   })
   const guestEmail = await userEmail(booking.user_id)
@@ -3508,11 +3524,7 @@ export async function hostCancelAcceptedBooking(
       guestEmail,
       'Your reservation was cancelled — Quick In',
       'The host cancelled your reservation',
-      [
-        `Your reservation at <strong>${booking.title}</strong> was cancelled by the host.`,
-        `Dates: ${booking.check_in} → ${booking.check_out}.`,
-        'Please don’t send a payment for this stay. If you already did, we will refund it in full once we confirm the transfer.',
-      ],
+      [DATES_GONE_MESSAGE],
       { label: 'Explore stays', url: `${WEB_URL}/explore` }
     )
   }
