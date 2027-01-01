@@ -228,6 +228,7 @@ const AUDIT_LABELS: Record<string, string> = {
   host_application_approved: 'Approved a host application',
   host_application_rejected: 'Rejected a host application',
   analytics_export: 'Exported an analytics report',
+  ops_export: 'Exported an Excel file',
   resort_create: 'Created a resort',
   resort_update: 'Updated a resort',
   resort_assign: 'Assigned listings to a resort',

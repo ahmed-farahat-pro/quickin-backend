@@ -5,7 +5,7 @@
 // whose contract is "produces a genuine .xlsx with the right cell types".
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { toXlsx, toCell, attachmentName } from '../../src/lib/local/xlsx.ts'
+import { toXlsx, toXlsxWorkbook, toCell, attachmentName } from '../../src/lib/local/xlsx.ts'
 
 /** An .xlsx is a ZIP archive, so it must begin with the local-file-header magic. */
 const isXlsx = (buf) => buf.subarray(0, 2).toString('latin1') === 'PK'
@@ -115,5 +115,19 @@ describe('attachmentName', () => {
   test('falls back when the base sanitizes to nothing', () => {
     assert.equal(attachmentName('///', 'csv'), 'report.csv')
     assert.equal(attachmentName('', 'csv'), 'report.csv')
+  })
+})
+
+describe('toXlsxWorkbook', () => {
+  test('writes several sheets, including an empty one', async () => {
+    const buf = await toXlsxWorkbook([
+      { name: 'Refunds due', headers: ['Guest', 'Phone'], widths: [20, 18], rows: [['منى', '+201001234567']] },
+      { name: 'Refunds sent', headers: ['Guest'], rows: [] },
+    ])
+    assert.ok(isXlsx(buf))
+    // Entry names sit uncompressed in the ZIP, so each sheet can be seen there.
+    const names = buf.toString('latin1')
+    assert.ok(names.includes('xl/worksheets/sheet1.xml'))
+    assert.ok(names.includes('xl/worksheets/sheet2.xml'))
   })
 })

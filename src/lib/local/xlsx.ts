@@ -52,6 +52,30 @@ export async function toXlsx(
   return out.toBuffer()
 }
 
+/** One tab of a workbook. `widths` are in characters, one per header. */
+export interface XlsxSheet {
+  name: string
+  headers: readonly string[]
+  widths?: readonly number[]
+  rows: readonly (readonly Primitive[])[]
+}
+
+/** Build an .xlsx with one or more sheets, each with a bold, frozen header row. */
+export async function toXlsxWorkbook(sheets: readonly XlsxSheet[]): Promise<Buffer> {
+  const out = await writeXlsxFile(
+    sheets.map((s) => ({
+      data: [
+        s.headers.map((h) => ({ value: String(h), fontWeight: 'bold' as const, type: String })),
+        ...s.rows.map((r) => r.map(toCell)),
+      ],
+      sheet: s.name.replace(/[:\\/?*[\]]/g, '-').slice(0, 31) || 'Report',
+      stickyRowsCount: 1,
+      ...(s.widths ? { columns: s.widths.map((width) => ({ width })) } : null),
+    })) as never,
+  )
+  return out.toBuffer()
+}
+
 /** RFC 6266 filename, ASCII-safe. A filename with a comma or quote in it breaks
  *  the Content-Disposition header in some browsers. */
 export function attachmentName(base: string, ext: 'csv' | 'xlsx'): string {

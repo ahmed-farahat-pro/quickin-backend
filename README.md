@@ -2507,7 +2507,9 @@ reverses it.
 
 Each `recent[]` row now also carries **`cancelled`** (boolean) and **`refundPercent`**
 (0–100) so a client can label the row rather than showing an unexplained part-payment.
-Both are additive; `status` keeps its two values (`paid_out` / `upcoming`) because shipped
+The row also carries **`listing_id`** and **`image`** (the listing's cover photo, or `null`), so a
+host can see which place was paid for and open it, as on `GET /api/local/host/bookings`.
+All are additive; `status` keeps its two values (`paid_out` / `upcoming`) because shipped
 mobile decoders switch on it.
 
 ## Timestamps are serialised as real UTC

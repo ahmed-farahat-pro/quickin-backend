@@ -5260,7 +5260,7 @@ function toRefundRow(r: Record<string, unknown>): RefundRow {
 /** Cancelled, owed money, guest had paid, nobody has sent it. The SQL twin of
  *  isRefundDue(). LEFT JOIN on users so a deleted guest account still shows the
  *  debt — the money is owed whether or not the account survives. */
-const REFUND_DUE_SQL = `
+export const REFUND_DUE_SQL = `
   b.status = 'cancelled'
   AND b.refunded_at IS NULL
   AND COALESCE(b.refund_percent, 0) > 0

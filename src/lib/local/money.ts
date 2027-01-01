@@ -150,7 +150,12 @@ export interface HostEarnings {
   guestPaid: number
   recent: {
     booking_id: string
+    /** The listing this money is for, so a client can open it from the row. */
+    listing_id: string
     title: string
+    /** The listing's cover photo; null when it has none. Same column as
+     *  `image` on GET /api/local/host/bookings. */
+    image: string | null
     check_in: string
     check_out: string
     /** What the guest paid and did NOT get back (commission-inclusive). */
@@ -194,7 +199,8 @@ export async function getHostEarnings(hostId: string): Promise<HostEarnings> {
     return { currency: 'EGP', totalEarned: 0, paidOut: 0, pending: 0, bookingsCount: 0, commissionRate: rate, guestPaid: 0, recent: [] }
   }
   const { rows } = await pool.query(
-    `SELECT b.id AS booking_id, l.title,
+    `SELECT b.id AS booking_id, l.id AS listing_id, l.title,
+            (SELECT url FROM listing_images li WHERE li.listing_id = l.id ORDER BY li."order" LIMIT 1) AS image,
             to_char(b.check_in, 'YYYY-MM-DD') AS check_in,
             to_char(b.check_out, 'YYYY-MM-DD') AS check_out,
             ${sqlRetained(sqlWithCommission('b.total_price', BOOKING_RATE_SQL))}::float8 AS gross,
@@ -222,7 +228,8 @@ export async function getHostEarnings(hostId: string): Promise<HostEarnings> {
     const status: 'paid_out' | 'upcoming' = r.stay_over ? 'paid_out' : 'upcoming'
     if (status === 'paid_out') paidOut += net
     return {
-      booking_id: r.booking_id, title: r.title, check_in: r.check_in, check_out: r.check_out,
+      booking_id: r.booking_id, listing_id: r.listing_id, title: r.title, image: r.image ?? null,
+      check_in: r.check_in, check_out: r.check_out,
       gross, net, status, paid_at: r.paid_at,
       cancelled: r.cancelled === true,
       refundPercent: Number(r.refund_percent) || 0,
